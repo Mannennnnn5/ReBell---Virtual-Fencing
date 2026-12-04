@@ -1,7 +1,8 @@
 // =============================================================================
 //  Collar (cow locator) – settings
-//  Hardware: Heltec WiFi LoRa 32 V4 + L76K GNSS module + TPS63020 5 V step-up
-//            + MG90S/MF90 servo on the bell latch
+//  Hardware: Heltec WiFi LoRa 32 V4 + L76K GNSS module, powered from a 2S 18650
+//            pack (7.1 V) through an LM2596 (4.1 V) + DRI0044 driver + GW4632
+//            6 V worm-gear motor on the bell wire (test setup, 4 Dec 2026)
 // =============================================================================
 #pragma once
 
@@ -32,18 +33,33 @@
 // 0 = field mode: lowest power, deep sleep between reports, OLED off.
 #define VF_DEBUG          1
 
-// ------------------------------------------------------------- servo --------
-// Pulse widths found with test sketch T4. LOCK = bell silent, RING = bell free.
-#if VF_BENCH
-// Bench: MF90 on D4 turns a full 180 degrees (0 deg = inside / silent, 180 deg = outside / bell)
-#define SERVO_US_LOCK     500
-#define SERVO_US_RING     2500
-#define SERVO_MOVE_MS     800     // 180 degrees takes ~0.4-0.5 s
-#else
-#define SERVO_US_LOCK     1000
-#define SERVO_US_RING     2000
-#define SERVO_MOVE_MS     600
-#endif
+// ------------------------------------------------------------- motor --------
+// GW4632-370 6 V worm-gear motor through the DFRobot DRI0044 driver
+// (pins in heltec_v4.h: DIR = GPIO6, PWM = GPIO48).
+// Cow goes OUTSIDE the fence -> motor runs MOTOR_RELEASE_MS -> bell released (rings)
+// Cow comes back INSIDE      -> motor runs MOTOR_SILENCE_MS the other way -> bell clamped (silent)
+// No current sensor yet (INA219 not fitted): the motor simply runs for a fixed time.
+// Keep the times short enough that the motor never pushes against the end:
+// a blocked motor draws ~3-4 A, more than the 2 A fuse, the battery and the driver can take.
+#define MOTOR_SILENCE_MS    4000   // clamp / silence the bell: 4 s (cow back inside)
+#define MOTOR_RELEASE_MS    2000   // release the bell: 2 s (cow outside)
+#define MOTOR_RAMP_MS       100    // soft start (part of the run time)
+#define MOTOR_DUTY_PCT      100    // 100 = full pack voltage (~7.1 V); 85 = ~6 V
+#define MOTOR_PWM_HZ        20000
+// DIR levels, tested 4 Dec: DIR HIGH releases the clapper, DIR LOW clamps it.
+// If the bell goes the wrong way, swap HIGH and LOW here
+// (or swap the two motor wires on M1+ / M1-).
+#define MOTOR_DIR_SILENCE   LOW     // clamp: bell silent (cow back inside)
+#define MOTOR_DIR_RING      HIGH    // release: bell rings (cow outside)
+// 0 = don't move the motor at power-up (start the test with the bell clamped by hand).
+// 1 = clamp for MOTOR_SILENCE_MS at power-up (pushes against the end if it's already clamped!).
+#define MOTOR_MOVE_AT_BOOT  0
+
+// ------------------------------------------------------------- battery ------
+// The Heltec runs from the LM2596 (4.1 V), so its battery reading means nothing.
+// 1 = report a fake battery level to the website. 0 = real reading.
+#define FAKE_BATTERY        1
+#define FAKE_BATTERY_PCT    80
 
 // ------------------------------------------------------- test fence ---------
 // For garden / field tests without the cloud: if no fence has been received,
@@ -55,9 +71,9 @@
 
 // ------------------------------------------------------ default behaviour ----
 // All of these can be changed over the air with a CONFIG downlink.
-// TEST SETTING: a report every 5 s (field use: VF_DEFAULT_PERIOD_S = 120 s, which saves
+// TEST SETTING: GPS + a report every 2 s (field use: VF_DEFAULT_PERIOD_S = 120 s, which saves
 // battery and airtime). The gateway's COLLAR_REPORT_PERIOD_S must be the same.
-#define DEF_REPORT_PERIOD_S   5
+#define DEF_REPORT_PERIOD_S   2
 #define DEF_NEAR_DIST_M       15     // closer than this -> fast GNSS mode (prototype: small fence)
 #define DEF_BELL_ENABLED      1
 #define DEF_CUE_MAX_S         20     // bell on at most 20 s per episode
@@ -81,7 +97,8 @@
 #define OUT_FIX_INTERVAL_MS   5000    // fix interval while outside (every 5 s)
 #define ZONE_HYSTERESIS_M     3       // must be 3 m back inside to count as returned
 #define OUTSIDE_CONFIRM_FIXES 2       // consecutive outside fixes before the bell
-#define LOW_BATT_MV           3450    // ~10 % left
+#define LOW_BATT_PCT          20      // battery warning to the website below 20 %
+#define BATT_CHECK_MS         600000  // measure the battery every 10 minutes
 #define EVENT_RETRIES         3
-#define DUTY_LIMIT_PERMILLE   60      // self-limit to 6 % airtime per hour (legal: 10 %)
-                                      // a report every 5 s uses ~4 % (206 ms / 5 s)
+#define DUTY_LIMIT_PERMILLE   80      // self-limit to 8 % airtime per hour (legal: 10 %)
+                                      // a report every 2 s at SF8 uses ~5.7 % (113 ms / 2 s)

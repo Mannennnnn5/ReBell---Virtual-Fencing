@@ -23,6 +23,8 @@
 #define PIN_BUTTON        0      // BOOT button
 #define PIN_SERVO_SIG     4      // servo signal wire on D4 (servo powered from VIN + GND)
 #define PIN_SERVO_PWR_EN  26     // not wired on the bench (servo always on VIN)
+#define PIN_MOTOR_DIR     18     // bench: motor driver DIR (optional)
+#define PIN_MOTOR_PWM     5      // bench: motor driver PWM (optional)
 #define PIN_VEXT          27     // not used on the bench
 #define PIN_OLED_SDA      21
 #define PIN_OLED_SCL      22
@@ -59,6 +61,7 @@ static inline void vextOff() {}
 // ------------------------------------------------------------ OLED ----------
 // Stand-in with the same methods as ThingPulse SSD1306Wire (draws nothing).
 static const uint8_t ArialMT_Plain_10[1] = {0};
+static const uint8_t ArialMT_Plain_24[1] = {0};
 enum OLEDDISPLAY_TEXT_ALIGNMENT { TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, TEXT_ALIGN_CENTER, TEXT_ALIGN_CENTER_BOTH };
 class SSD1306Wire {
  public:
@@ -69,6 +72,7 @@ class SSD1306Wire {
   void setTextAlignment(OLEDDISPLAY_TEXT_ALIGNMENT) {}
   void clear() {}
   void drawString(int16_t, int16_t, const String &) {}
+  void drawHorizontalLine(int16_t, int16_t, int16_t) {}
   void display() {}
 };
 

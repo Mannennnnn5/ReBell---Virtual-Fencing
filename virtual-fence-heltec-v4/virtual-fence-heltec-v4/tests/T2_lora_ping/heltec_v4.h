@@ -64,7 +64,12 @@
 #define OLED_ADDR         0x3C
 
 // ------------------------------------------------------------ our wiring ----
-// Collar only. Both are RTC GPIOs on header J3 (no other use on the V4).
+// Collar: DC worm-gear motor through a DFRobot DRI0044 (TB6612) driver.
+// Do NOT use GPIO26: the V4's ESP32-S3R2 uses it as the chip-select of its
+// built-in PSRAM; driving it crashes the board at start-up (blank screen).
+#define PIN_MOTOR_DIR     6      // J3 pin 17 -> DRI0044 DIR1
+#define PIN_MOTOR_PWM     48     // J2 pin 14 -> DRI0044 PWM1
+// Old servo wiring, only used by test sketch T4_servo
 #define PIN_SERVO_SIG     6      // J3 pin 17 -> servo signal (orange)
 #define PIN_SERVO_PWR_EN  4      // J3 pin 15 -> TPS63020 EN (HIGH = 5 V on)
 

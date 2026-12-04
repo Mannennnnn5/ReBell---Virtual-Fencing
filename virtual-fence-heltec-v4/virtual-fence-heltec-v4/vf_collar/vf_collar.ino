@@ -4,7 +4,8 @@
 //  One cycle:
 //    1. get a GPS fix from the L76K (NMEA, TinyGPSPlus)
 //    2. signed distance to the fence polygon stored on the collar
-//    3. bell cue: servo moves the clapper latch (RING / LOCK), with welfare
+//    3. bell: worm-gear motor releases (RING) or tightens (silent) the bell wire,
+//       1 s per move (motorMove), with welfare
 //       limits (max episodes, escape distance) and events (exit/return/escaped)
 //    4. report position in this collar's TDMA slot, listen for the gateway's
 //       reply (ACK, CONFIG, FENCE chunks)
@@ -86,9 +87,10 @@ RTC_DATA_ATTR uint32_t     stagingMask;
 static uint64_t epochMsRef = 0;
 static uint32_t millisRef = 0;
 static bool     bellOn = false;
-static uint32_t cueStartMs = 0, pauseStartMs = 0;
+static uint16_t battMvCache = 0;                // battery, measured every BATT_CHECK_MS
+static uint32_t battReadMs = 0;
 static uint32_t soundUntilMs = 0;               // "ring now" from the website, 0 = off
-static int8_t   linkOk = -1;                   // last report answered by the gateway? -1 = not sent yet
+static uint32_t lastRxMs = 0;                  // last message from the gateway (it answers at least every 20 s)
 static volatile bool radioIrq = false;
 static void IRAM_ATTR onRadioIrq() { radioIrq = true; }
 
@@ -128,6 +130,19 @@ static int gnssHeard(int &best) {
 }
 
 static void showStatus();
+
+// Battery voltage, measured at start-up and then every 10 minutes (BATT_CHECK_MS).
+static uint16_t battMv() {
+#if FAKE_BATTERY
+  return 3300 + (uint16_t)FAKE_BATTERY_PCT * 850 / 100;     // fake level (LM2596 feeds the board)
+#endif
+  if (!battMvCache || millis() - battReadMs > BATT_CHECK_MS) {
+    battMvCache = batteryMv();
+    battReadMs = millis();
+    LOG("[batt] %u mV, %u %%\n", battMvCache, batteryPercent(battMvCache));
+  }
+  return battMvCache;
+}
 
 static void feedGps() {
 #if VF_BENCH
@@ -195,21 +210,53 @@ static void queueEvent(uint8_t ev) {
 }
 
 // =============================================================================
-//  Bell = servo on the clapper latch, powered only while it moves
+//  Bell = worm-gear motor on the bell wire (DRI0044 driver, DIR + PWM)
+//  ring = true : cow outside -> release the wire, bell rings
+//  ring = false: cow inside  -> tighten the wire, bell silent
+//  The motor runs MOTOR_RELEASE_MS (ring) or MOTOR_SILENCE_MS (silent), then stops
+//  (no current sensor yet).
 // =============================================================================
-static void servoMove(bool ring) {
-  const uint16_t us = ring ? SERVO_US_RING : SERVO_US_LOCK;
-  gpio_hold_dis((gpio_num_t)PIN_SERVO_PWR_EN);
-  gpio_hold_dis((gpio_num_t)PIN_SERVO_SIG);
-  ledcAttach(PIN_SERVO_SIG, 50, 14);
-  ledcWrite(PIN_SERVO_SIG, (uint32_t)us * 16384 / 20000);
-  pinMode(PIN_SERVO_PWR_EN, OUTPUT);
-  digitalWrite(PIN_SERVO_PWR_EN, HIGH);        // 5 V on
-  waitMs(SERVO_MOVE_MS);
-  digitalWrite(PIN_SERVO_PWR_EN, LOW);         // 5 V off
-  ledcDetach(PIN_SERVO_SIG);
-  pinMode(PIN_SERVO_SIG, OUTPUT);
-  digitalWrite(PIN_SERVO_SIG, LOW);
+static void motorShow(const char *big, const char *small) {
+#if VF_DEBUG && !VF_BENCH
+  display.clear();
+  display.setFont(ArialMT_Plain_24);
+  display.drawString(0, 8, big);
+  display.setFont(ArialMT_Plain_10);
+  display.drawString(0, 44, small);
+  display.display();
+#endif
+}
+
+static void motorStop() {
+  ledcWrite(PIN_MOTOR_PWM, 0);
+  ledcDetach(PIN_MOTOR_PWM);
+  pinMode(PIN_MOTOR_PWM, OUTPUT);
+  digitalWrite(PIN_MOTOR_PWM, LOW);              // PWM LOW = motor off
+  digitalWrite(PIN_MOTOR_DIR, LOW);
+}
+
+static void motorMove(bool ring) {
+  const uint32_t full = 255UL * MOTOR_DUTY_PCT / 100;
+  const uint32_t runMs = ring ? MOTOR_RELEASE_MS : MOTOR_SILENCE_MS;
+  gpio_hold_dis((gpio_num_t)PIN_MOTOR_DIR);
+  gpio_hold_dis((gpio_num_t)PIN_MOTOR_PWM);
+  pinMode(PIN_MOTOR_DIR, OUTPUT);
+  digitalWrite(PIN_MOTOR_DIR, ring ? MOTOR_DIR_RING : MOTOR_DIR_SILENCE);
+  ledcAttach(PIN_MOTOR_PWM, MOTOR_PWM_HZ, 8);
+  motorShow("Motor ON", ring ? "releasing: bell rings" : "clamping: bell silent");
+  LOG("[motor] ON %s for %u ms\n", ring ? "release (ring)" : "clamp (silent)", (unsigned)runMs);
+
+  const uint32_t t0 = millis();
+  while (millis() - t0 < runMs) {
+    const uint32_t t = millis() - t0;
+    const uint32_t duty = (t < MOTOR_RAMP_MS) ? full * (t + 1) / MOTOR_RAMP_MS : full;   // soft start
+    ledcWrite(PIN_MOTOR_PWM, duty);
+    feedGps();
+    delay(2);
+  }
+  motorStop();
+  motorShow("Motor OFF", ring ? "bell free (ringing)" : "bell clamped (silent)");
+  LOG("[motor] OFF\n");
   st.servoRing = ring;
 }
 
@@ -217,14 +264,14 @@ static bool soundActive() { return soundUntilMs && (int32_t)(soundUntilMs - mill
 
 static void setBell(bool on) {
   if (soundActive()) on = true;                                  // farmer pressed "Ring now"
-  else if (on && (!cfg.bellEnabled || st.mode == VF_MODE_SILENT)) on = false;
+  else if (on && (cfg.bellEnabled != VF_BELLS_ON || st.mode == VF_MODE_SILENT)) on = false;
   if (on == bellOn) return;
   bellOn = on;
 #if VF_BENCH
   digitalWrite(PIN_LED, on ? HIGH : LOW);   // bench: on-board LED = bell ringing
 #endif
-  servoMove(on);
-  LOG("[bell] %s\n", on ? "RING" : "lock");
+  motorMove(on);
+  LOG("[bell] %s\n", on ? "RING" : "silent");
 }
 
 // Herd switch (CONFIG), per-collar mode and "ring now" can change at any
@@ -233,11 +280,13 @@ static void applyBellPolicy() {
   if (soundUntilMs && !soundActive()) {
     soundUntilMs = 0;
     LOG("[bell] ring-now finished\n");
-    setBell(false);
+    setBell(st.zone == VF_ZONE_OUTSIDE);                         // keeps ringing if the cow is outside
   } else if (soundActive()) {
     setBell(true);
-  } else if (bellOn && (!cfg.bellEnabled || st.mode == VF_MODE_SILENT)) {
+  } else if (bellOn && (cfg.bellEnabled != VF_BELLS_ON || st.mode == VF_MODE_SILENT)) {
     setBell(false);
+  } else if (st.zone == VF_ZONE_OUTSIDE) {
+    setBell(true);                                               // bells switched on again
   }
 }
 
@@ -346,7 +395,7 @@ static bool sendAndListen(const uint8_t *buf, size_t len, int ackSeq = -1) {
     handleDownlink(in, n);
   }
   radio.standby();
-  linkOk = st.rxCount != rxBefore;
+  if (st.rxCount != rxBefore) lastRxMs = millis() | 1;
   return acked;
 }
 
@@ -374,7 +423,7 @@ static void handleDownlink(const uint8_t *buf, size_t len) {
       if (c->cfgVer == cfg.ver) return;
       cfg.ver = c->cfgVer;
       const uint16_t period = c->reportPeriodS;
-      cfg.reportPeriodS = period < 5 ? 5 : period;
+      cfg.reportPeriodS = period < 2 ? 2 : period;
       cfg.nearDistM = c->nearDistM;  cfg.bellEnabled = c->bellEnabled;
       cfg.cueMaxS = c->cueMaxS;      cfg.cuePauseS = c->cuePauseS;
       cfg.maxEpisodes = c->maxEpisodes; cfg.escapeDistM = c->escapeDistM;
@@ -422,9 +471,9 @@ static void handleDownlink(const uint8_t *buf, size_t len) {
 static void buildPosition(VfPosition &p, uint8_t event) {
   memset(&p, 0, sizeof(p));
   p.h = {event ? (uint8_t)VF_MSG_EVENT : (uint8_t)VF_MSG_POSITION, NET_ID, DEVICE_ID, ++st.seq};
-  const uint16_t mv = batteryMv();
+  const uint16_t mv = battMv();
   p.flags = (st.fixValid ? VF_FLAG_FIX_VALID : 0) | (bellOn ? VF_FLAG_BELL_ON : 0) |
-            (mv < LOW_BATT_MV ? VF_FLAG_LOW_BATT : 0) | (fence.valid() ? 0 : VF_FLAG_NO_FENCE) |
+            (batteryPercent(mv) < LOW_BATT_PCT ? VF_FLAG_LOW_BATT : 0) | (fence.valid() ? 0 : VF_FLAG_NO_FENCE) |
             (st.zone << VF_FLAG_ZONE_SHIFT);
   p.lat = st.lat; p.lon = st.lon;
   p.fenceDistM = st.distM;
@@ -481,90 +530,67 @@ static void sendPeriodicReport() {
 //  Fence state machine + bell cue
 // =============================================================================
 static void updateZone() {
-  if (!fence.valid() || !st.fixValid) {
+  if (!fence.valid()) {
     st.distM = INT16_MAX;
-    if (!fence.valid()) st.zone = VF_ZONE_UNKNOWN;
+    st.zone = VF_ZONE_UNKNOWN;
     setBell(false);
     return;
   }
+  if (!st.fixValid) return;                    // GPS missed a reading: keep the last state (bell keeps ringing)
   const double d = geo::signedDistance(fence, st.lat, st.lon);
   const long dl = lround(d);
   st.distM = (int16_t)(dl < -32000 ? -32000 : (dl > 32000 ? 32000 : dl));
   const uint8_t prev = st.zone;
 
-  if (prev == VF_ZONE_ESCAPED) {                         // silent until clearly back inside
-    if (d >= ZONE_HYSTERESIS_M) {
-      st.zone = (d < cfg.nearDistM) ? VF_ZONE_NEAR : VF_ZONE_INSIDE;
-      st.episodes = 0; st.outsideCount = 0;
-      queueEvent(VF_EVT_RETURN);
-    }
-    return;
-  }
   if (d < 0) {                                           // outside
     if (prev != VF_ZONE_OUTSIDE) {
       if (++st.outsideCount < OUTSIDE_CONFIRM_FIXES) return;
-      st.zone = VF_ZONE_OUTSIDE; st.episodes = 0;
+      st.zone = VF_ZONE_OUTSIDE;
       queueEvent(VF_EVT_EXIT);
-      setBell(true); cueStartMs = millis();
-      return;
     }
-    const bool escapedFar = (-d) > cfg.escapeDistM;
-    if (bellOn && (millis() - cueStartMs) > cfg.cueMaxS * 1000UL) {
-      setBell(false); pauseStartMs = millis(); st.episodes++;
-    } else if (!bellOn && (millis() - pauseStartMs) > cfg.cuePauseS * 1000UL) {
-      setBell(true); cueStartMs = millis();
-    }
-    if (st.episodes >= cfg.maxEpisodes || escapedFar) {  // welfare limit
-      setBell(false);
-      st.zone = VF_ZONE_ESCAPED;
-      queueEvent(VF_EVT_ESCAPED);
-    }
-    return;
+    setBell(true);                                       // rings as long as the cow is outside
+    return;                                              // (unless the farmer switched bells off)
   }
   st.outsideCount = 0;                                   // inside
   if (prev == VF_ZONE_OUTSIDE) {
-    if (d < ZONE_HYSTERESIS_M) return;
-    setBell(false);
+    if (d < ZONE_HYSTERESIS_M) { setBell(true); return; }   // must be 3 m back inside
     queueEvent(VF_EVT_RETURN);
   }
+  setBell(false);                                        // ("Ring now" keeps it ringing)
   st.zone = (d < cfg.nearDistM) ? VF_ZONE_NEAR : VF_ZONE_INSIDE;
-  st.episodes = 0;
 }
 
 // =============================================================================
 //  Display (bench mode only)
 // =============================================================================
-// Screen (same layout as the gateway):
-//   C1  LoRa ok  rx 4       t=178s
-//   INSIDE  12 m  bell off
-//   FIX 9 used  +-8 m
-//   46.53902 N  6.62114 E
+// Cow names, the same list as on the website (collar 1 = Maple, 2 = Clover, ...).
+static const char *const COW_NAMES[] = {"Maple", "Clover", "Daisy", "Bella", "Luna", "Moka", "Rosie", "Hazel", "Willow", "Pearl",
+                                        "Ginger", "Poppy", "Honey", "Olive", "Ruby", "Fern", "Tulip", "Nora", "Lily", "Bluebell"};
+// Screen (name in a big font):
+//   1.Maple
+//   ------------------
+//   INSIDE 12 m
+//   SAT 9  Sound AUTO     (Sound ON / OFF / NIGHT / AUTO)
+//   Battery 76 %  LoRa ok
 static void showStatus() {
 #if VF_DEBUG
-  static const char *zn[] = {"no fence", "INSIDE", "NEAR", "OUTSIDE", "ESCAPED"};
-  const uint32_t up = millis() / 1000;
+  const bool out = st.zone == VF_ZONE_OUTSIDE || st.zone == VF_ZONE_ESCAPED;
+  const char *zone = !fence.valid() ? "NO FENCE" : !st.fixValid ? "NO GPS" : out ? "OUTSIDE" : "INSIDE";
   display.clear();
   display.setTextAlignment(TEXT_ALIGN_LEFT);
-  display.drawString(0, 0, String("C") + DEVICE_ID + "  " +
-                           (linkOk < 0 ? "LoRa ..." : linkOk ? "LoRa ok" : "LoRa --") + "  rx " + st.rxCount);
-  display.setTextAlignment(TEXT_ALIGN_RIGHT);
-  display.drawString(128, 0, up < 10000 ? "t=" + String(up) + "s" : "t=" + String(up / 60) + "m");
-  display.setTextAlignment(TEXT_ALIGN_LEFT);
-  display.drawString(0, 14, String(zn[st.zone < 5 ? st.zone : 0]) +
-                            (st.distM == INT16_MAX ? String("") : "  " + String(st.distM) + " m") +
-                            (bellOn ? "  RINGING" : st.mode == VF_MODE_SILENT ? "  bell off" : "  bell auto"));
-  if (st.fixValid) {
-    const double lat = st.lat * 1e-7, lon = st.lon * 1e-7;
-    display.drawString(0, 28, "FIX " + String(st.sats) + " used  +-" + String(st.hAccDm / 10.0f, 0) + " m");
-    display.drawString(0, 42, String(fabs(lat), 5) + (lat >= 0 ? " N  " : " S  ") + String(fabs(lon), 5) + (lon >= 0 ? " E" : " W"));
-  } else {
-    int best;
-    const int heard = gnssHeard(best);
-    display.drawString(0, 28, "GPS searching... heard " + String(heard));
-    display.drawString(0, 42, gps.charsProcessed() < 10 ? String("no GNSS data - check module")
-                              : heard == 0 ? String("no satellites - open sky / antenna")
-                              : "best signal " + String(best) + " dB" + (heard < 4 ? "  need 4+" : "  wait..."));
-  }
+  display.setFont(ArialMT_Plain_24);
+  display.drawString(0, -2, String(DEVICE_ID) + "." + COW_NAMES[(DEVICE_ID + 19) % 20]);
+  display.drawHorizontalLine(0, 25, 128);                                       // line under the name
+  display.setFont(ArialMT_Plain_10);
+  display.drawString(0, 26, String(zone) +
+                            (st.distM == INT16_MAX || !st.fixValid ? String("") : " " + String(abs(st.distM)) + " m"));
+  // Sound: ON = ringing now, OFF = switched off, NIGHT = silent hours, AUTO = rings if the cow leaves
+  const char *sound = bellOn ? "ON" : (st.mode == VF_MODE_SILENT || cfg.bellEnabled == VF_BELLS_OFF) ? "OFF"
+                    : cfg.bellEnabled == VF_BELLS_NIGHT ? "NIGHT" : "AUTO";
+  display.drawString(0, 39, "SAT " + String(st.fixValid ? st.sats : 0) + "  Sound " + sound);
+  const uint16_t mv = battMv();
+  display.drawString(0, 52, "Battery " + String(batteryPercent(mv)) + " %  " +
+                            (st.txCount == 0 ? "LoRa ..." : lastRxMs && millis() - lastRxMs < 60000UL ? "LoRa ok" : "LoRa --"));
   display.display();
 #endif
 }
@@ -580,7 +606,7 @@ static void sleepUntilNextSlot() {
     sleepMs = (wake > now) ? (wake - now) : 1000;
   }
 #if VF_DEBUG
-  LOG("[sleep] bench mode: waiting %llu ms (no deep sleep)\n", sleepMs);
+  if (sleepMs > 5000) LOG("[sleep] bench mode: waiting %llu ms (no deep sleep)\n", sleepMs);
   showStatus();
   waitMs((uint32_t)sleepMs);
 #else
@@ -588,11 +614,11 @@ static void sleepUntilNextSlot() {
   st.sleepMs = sleepMs;
   radio.sleep();
   femSleep();
-  // freeze outputs: servo power off, signal low, GNSS on (or off)
-  digitalWrite(PIN_SERVO_PWR_EN, LOW);
-  digitalWrite(PIN_SERVO_SIG, LOW);
-  gpio_hold_en((gpio_num_t)PIN_SERVO_PWR_EN);
-  gpio_hold_en((gpio_num_t)PIN_SERVO_SIG);
+  // freeze outputs: motor off (PWM + DIR low), GNSS on (or off)
+  digitalWrite(PIN_MOTOR_PWM, LOW);
+  digitalWrite(PIN_MOTOR_DIR, LOW);
+  gpio_hold_en((gpio_num_t)PIN_MOTOR_PWM);
+  gpio_hold_en((gpio_num_t)PIN_MOTOR_DIR);
   digitalWrite(PIN_GNSS_EN, GNSS_OFF_IN_SLEEP ? HIGH : LOW);
   gpio_hold_en((gpio_num_t)PIN_GNSS_EN);
   gpio_hold_en((gpio_num_t)PIN_GNSS_WAKE);
@@ -609,11 +635,11 @@ static void sleepUntilNextSlot() {
 // =============================================================================
 void setup() {
   const bool wokeFromSleep = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
-  gpio_hold_dis((gpio_num_t)PIN_SERVO_PWR_EN);
-  gpio_hold_dis((gpio_num_t)PIN_SERVO_SIG);
+  gpio_hold_dis((gpio_num_t)PIN_MOTOR_PWM);
+  gpio_hold_dis((gpio_num_t)PIN_MOTOR_DIR);
   gpio_hold_dis((gpio_num_t)PIN_VEXT);
-  pinMode(PIN_SERVO_PWR_EN, OUTPUT); digitalWrite(PIN_SERVO_PWR_EN, LOW);
-  pinMode(PIN_SERVO_SIG, OUTPUT);    digitalWrite(PIN_SERVO_SIG, LOW);
+  pinMode(PIN_MOTOR_PWM, OUTPUT); digitalWrite(PIN_MOTOR_PWM, LOW);   // motor off first
+  pinMode(PIN_MOTOR_DIR, OUTPUT); digitalWrite(PIN_MOTOR_DIR, LOW);
   pinMode(PIN_LED, OUTPUT);
   setCpuFrequencyMhz(80);
 
@@ -650,7 +676,7 @@ void setup() {
   if (coldBoot) { delay(300); l76kCommand("PCAS04,7"); }   // GPS + BeiDou + GLONASS
   const int16_t rs = vfRadioBegin(onRadioIrq);
   LOG("[lora] %s (%d), front end %s\n", rs == RADIOLIB_ERR_NONE ? "ok" : "FAILED", rs, femName());
-  if (coldBoot) servoMove(false);               // known state: latch locked
+  if (coldBoot && MOTOR_MOVE_AT_BOOT) motorMove(false);   // optional: tighten at power-up
   bellOn = false;
 }
 
@@ -658,11 +684,13 @@ void loop() {
   const bool fast = (st.zone == VF_ZONE_NEAR || st.zone == VF_ZONE_OUTSIDE);
   const bool quick = cfg.reportPeriodS < 60;                  // short report period (test)
   const bool cold = !st.haveTime || (!st.fixValid && !fast && !quick);
-  getFix(cold ? GNSS_COLD_TIMEOUT_MS : (fast || quick) ? 3000 : GNSS_FIX_TIMEOUT_MS);
+  getFix(cold ? GNSS_COLD_TIMEOUT_MS : quick ? 1500 : fast ? 3000 : GNSS_FIX_TIMEOUT_MS);
 
   maybeCreateTestFence();
   updateZone();
-  if (!st.lowBattSent && batteryMv() < LOW_BATT_MV) { st.lowBattSent = true; queueEvent(VF_EVT_LOW_BATT); }
+  const uint8_t pct = batteryPercent(battMv());
+  if (!st.lowBattSent && pct < LOW_BATT_PCT) { st.lowBattSent = true; queueEvent(VF_EVT_LOW_BATT); }
+  if (st.lowBattSent && pct >= LOW_BATT_PCT + 5) st.lowBattSent = false;     // charged again (solar)
 
   if (st.haveTime && !st.nextSlotMs) st.nextSlotMs = computeNextSlot(nowEpochMs());
   flushEvents();
@@ -670,7 +698,8 @@ void loop() {
   applyBellPolicy();
   showStatus();
 
-  if (st.zone == VF_ZONE_OUTSIDE || soundActive()) waitMs(OUT_FIX_INTERVAL_MS);
+  if (quick)                                                 sleepUntilNextSlot();  // GPS + report every period
+  else if (st.zone == VF_ZONE_OUTSIDE || soundActive()) waitMs(OUT_FIX_INTERVAL_MS);
   else if (st.zone == VF_ZONE_NEAR) waitMs(NEAR_FIX_INTERVAL_MS);
   else                              sleepUntilNextSlot();     // INSIDE, ESCAPED, UNKNOWN
 }

@@ -1,5 +1,23 @@
 # Alpine Virtual Fence – Heltec V4 prototype firmware
 
+## Test setup 4 Dec 2026: worm-gear motor instead of the servo
+
+One collar + one gateway, both Heltec V4, LoRa (`VF_BENCH 0`, `VF_RADIO_ESPNOW 0`).
+
+* Collar power: 2 × 18650 in series (≈ 7.1 V) → 2 A fuse → LM2596 (4.1 V) → Heltec BAT socket,
+  and the same pack → DRI0044 VM. Battery level on the website is FAKE (`FAKE_BATTERY_PCT` in
+  `vf_collar/config.h`), because the board only sees the LM2596's 4.1 V.
+* Motor: GW4632-370 6 V via DFRobot DRI0044. DIR = GPIO6 (J3-17), PWM = GPIO48 (J2-14),
+  driver GND = J3-1, driver VCC not connected.
+* Cow goes **outside** the fence → motor runs **2 s** (`MOTOR_RELEASE_MS`): bell released, rings.
+  Cow comes back **inside** → motor runs **4 s** the other way (`MOTOR_SILENCE_MS`): bell clamped, silent.
+  DIR HIGH = release, DIR LOW = clamp (tested 4 Dec). Swap HIGH/LOW in `config.h` if it goes the wrong way.
+* The motor does not move at power-up (`MOTOR_MOVE_AT_BOOT 0`): start with the bell clamped.
+* No current sensor yet: keep `MOTOR_SILENCE_MS` / `MOTOR_RELEASE_MS` short enough that the motor never pushes against the end.
+* Don't use GPIO26 for DIR: it's the built-in PSRAM's chip-select on the V4 and crashes the board.
+* The gateway firmware is unchanged.
+
+
 ```
 heltec-v4/
 ├── common/                 shared headers (master copies)

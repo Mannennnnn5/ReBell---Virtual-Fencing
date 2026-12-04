@@ -11,7 +11,8 @@
 #define VF_FREQ_HZ           869525000UL
 #define VF_BW_HZ             125000UL
 #define VF_FREQ_MHZ          869.525f
-#define VF_SF                9          // ~206 ms airtime for the 24-byte uplink
+#define VF_SF                8          // ~113 ms airtime for the 25-byte uplink (SF9: ~206 ms)
+                                        // SF8 so a report every 2 s stays under the legal 10 % airtime
 #define VF_CR                5          // 4/5
 #define VF_SYNC_WORD         0x12       // private LoRa network (not LoRaWAN 0x34)
 #define VF_PREAMBLE          8
@@ -23,6 +24,10 @@
 // each collar transmits only in slot (deviceId % VF_NUM_SLOTS).
 // Period 120 s / 0.4 s = 300 slots -> max 300 collars per gateway.
 #define VF_SLOT_MS           400
+// Herd bell setting in the CONFIG (bellEnabled): only ON lets the bells ring.
+#define VF_BELLS_OFF         0          // farmer switched all bells off
+#define VF_BELLS_ON          1
+#define VF_BELLS_NIGHT       2          // silent hours right now
 #define VF_DEFAULT_PERIOD_S  120
 #define VF_RX_WINDOW_MS      600        // collar listens this long after each TX
 
@@ -86,7 +91,7 @@ struct VfHeader {
   uint8_t  seq;
 };
 
-// 25 bytes total -> ~206 ms airtime at SF9/125 kHz (same symbols as 24 bytes)
+// 25 bytes total -> ~113 ms airtime at SF8/125 kHz (~206 ms at SF9)
 struct VfPosition {
   VfHeader h;
   uint8_t  flags;         // VF_FLAG_* | zone << 4
@@ -113,7 +118,7 @@ struct VfConfig {
   uint8_t  cfgVer;
   uint16_t reportPeriodS;   // TDMA period, multiple of slot length
   uint8_t  nearDistM;       // switch to fast GNSS inside this distance
-  uint8_t  bellEnabled;     // 0 = monitoring only (training phase)
+  uint8_t  bellEnabled;     // VF_BELLS_ON / VF_BELLS_OFF / VF_BELLS_NIGHT (silent hours)
   uint8_t  cueMaxS;         // max bell-on seconds per cue episode
   uint8_t  cuePauseS;       // pause between episodes
   uint8_t  maxEpisodes;     // after this many failed cues -> ESCAPED

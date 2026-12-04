@@ -40,7 +40,7 @@
 
 #define BATCH_INTERVAL_S   30          // publish position batches at most this often
 #define BATCH_MAX_BYTES    1800
-#define STATUS_INTERVAL_S  30          // gateway health (website marks it stale after 60 s)
+#define STATUS_INTERVAL_S  10          // gateway health + position (website marks it stale after 60 s)
 
 // ------------------------------------------------------------- website ------
 // 1 = publish in the ReBell website's format: one "telemetry" message per
@@ -54,8 +54,8 @@
 #define RING_NOW_S         60          // website "Ring now": seconds (collar caps it too)
 #define GW_TIMEZONE        "CET-1CEST,M3.5.0,M10.5.0/3"   // Switzerland/Denmark, for silent hours
 // Collars' report period, sent to every collar in a CONFIG.
-// TEST SETTING: 5 s (field use: VF_DEFAULT_PERIOD_S = 120 s). Same as the collar's DEF_REPORT_PERIOD_S.
-#define COLLAR_REPORT_PERIOD_S 5
+// TEST SETTING: 2 s (field use: VF_DEFAULT_PERIOD_S = 120 s). Same as the collar's DEF_REPORT_PERIOD_S.
+#define COLLAR_REPORT_PERIOD_S 2
 
 // Fixed position of the gateway (shown on the website map). 0, 0 = unknown.
 // With GATEWAY_GNSS the GPS fix is used instead (this is the fallback without fix).

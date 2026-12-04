@@ -86,7 +86,10 @@ int16_t  lastRssi = 0;
 uint16_t lastId = 0;
 static TaskHandle_t radioTaskHandle;
 static bool publishStatusSoon = false;
+static double savedLat = 0, savedLon = 0;       // last good gateway position (NVS), shown until a new fix
 static volatile bool radioReady = false;          // cloudTask waits for the radio set-up
+static bool radioOk = false;                      // LoRa radio started without error
+static uint16_t gwBattMv();                       // gateway battery (defined near showStatus)
 
 // ---------------------------------------------------------------- own GNSS --
 #if GATEWAY_GNSS
@@ -149,10 +152,10 @@ static void gnssBegin() {
 }
 #endif
 
-static int activeCollars() {                        // heard in the last 5 minutes
+static int activeCollars() {                        // heard in the last minute
   int n = 0;
   for (int i = 1; i < VF_MAX_COLLARS; i++)
-    if (collarSeenMs[i] && millis() - collarSeenMs[i] < 300000UL) n++;
+    if (collarSeenMs[i] && millis() - collarSeenMs[i] < 60000UL) n++;
   return n;
 }
 
@@ -171,6 +174,8 @@ static void loadDesired() {
   if (prefs.getBytesLength("cfg") == sizeof(VfConfig)) { prefs.getBytes("cfg", &desired.cfg, sizeof(VfConfig)); desired.haveCfg = true; }
   if (prefs.getBytesLength("modes") == sizeof(desired.mode)) prefs.getBytes("modes", desired.mode, sizeof(desired.mode));
   if (prefs.getBytesLength("bells") == sizeof(BellPlan)) prefs.getBytes("bells", &bells, sizeof(BellPlan));
+  savedLat = prefs.getDouble("lat", 0);
+  savedLon = prefs.getDouble("lon", 0);
   prefs.end();
 #if VF_BENCH
   if (!desired.fence.valid()) {                   // bench: start with the website's default fence
@@ -221,6 +226,8 @@ static void sendDown(const uint8_t *buf, size_t len) {
 
 static void replyTo(const VfPosition &p) {
   const uint16_t id = p.h.deviceId;
+  static uint32_t lastDownTo[VF_MAX_COLLARS];                  // last downlink per collar
+  const uint32_t downBefore = statDown;
   if (p.h.type == VF_MSG_EVENT || p.event != VF_EVT_NONE) {   // 1. ACK events
     VfAck a = {{VF_MSG_ACK, NET_ID, id, 0}, p.h.seq};
     delay(10);
@@ -262,10 +269,21 @@ static void replyTo(const VfPosition &p) {
     }
     LOG("[down] fence v%u (%u pts) -> %u\n", f.version, f.count, id);
   }
+  // 4. "I hear you": a short ACK if nothing was sent to this collar for 20 s,
+  //    so its screen can show "LoRa ok" (about 60 ms every 20 s = 0.3 % airtime per collar)
+  if (id < VF_MAX_COLLARS) {
+    if (statDown == downBefore && millis() - lastDownTo[id] > 20000UL) {
+      VfAck a = {{VF_MSG_ACK, NET_ID, id, 0}, p.h.seq};
+      delay(10);
+      sendDown((uint8_t *)&a, sizeof(a));
+    }
+    if (statDown != downBefore) lastDownTo[id] = millis();
+  }
 }
 
 static void radioTask(void *) {
   const int16_t s = vfRadioBegin(onRadioIrq, VF_RADIO_DBM);
+  radioOk = (s == RADIOLIB_ERR_NONE);
   radioReady = true;
   if (s != RADIOLIB_ERR_NONE) { LOG("[lora] radio init FAILED %d\n", s); vTaskDelete(nullptr); }
   radio.setRxBoostedGainMode(true);
@@ -306,7 +324,7 @@ static void radioTask(void *) {
 //  CLOUD TASK – Wi-Fi + MQTT + display
 // =============================================================================
 static const char *zoneName(uint8_t z) {
-  static const char *n[] = {"unknown", "inside", "near", "outside", "escaped"};
+  static const char *n[] = {"unknown", "inside", "inside", "outside", "outside"};   // no "near"/"escaped" for the farmer
   return z < 5 ? n[z] : "?";
 }
 static const char *eventName(uint8_t e) {
@@ -323,13 +341,14 @@ static bool clockValid() { return time(nullptr) > 1700000000; }
 static void applyBells() {
   if (bells.enabled && bells.schedEnabled && !clockValid()) return;   // wait for the internet clock
   bool active = bells.enabled;
+  bool night = false;
   if (bells.schedEnabled && clockValid()) {
     const time_t now = time(nullptr);
     struct tm t;
     localtime_r(&now, &t);
     const int m = t.tm_hour * 60 + t.tm_min, a = bells.offMin, b = bells.onMin;
     const bool silentHours = (a < b) ? (m >= a && m < b) : (m >= a || m < b);   // may cross midnight
-    if (silentHours) active = false;
+    if (silentHours && active) { active = false; night = true; }
   }
   bool changed = false;
   xSemaphoreTake(desiredMutex, portMAX_DELAY);
@@ -341,14 +360,15 @@ static void applyBells() {
     desired.cfg.cuePauseS = 10; desired.cfg.maxEpisodes = 5; desired.cfg.escapeDistM = 100;
     desired.haveCfg = true;
   }
-  if (desired.haveCfg && (desired.cfg.bellEnabled != 0) != active) {
-    desired.cfg.bellEnabled = active;
+  const uint8_t want = active ? VF_BELLS_ON : night ? VF_BELLS_NIGHT : VF_BELLS_OFF;
+  if (desired.haveCfg && desired.cfg.bellEnabled != want) {
+    desired.cfg.bellEnabled = want;
     desired.cfg.cfgVer = desired.cfg.cfgVer % 255 + 1;
     saveDesired();
     changed = true;
   }
   xSemaphoreGive(desiredMutex);
-  if (changed) LOG("[bells] all bells %s (config v%u)\n", active ? "ON" : "OFF", desired.cfg.cfgVer);
+  if (changed) LOG("[bells] all bells %s (config v%u)\n", active ? "ON" : night ? "NIGHT (silent hours)" : "OFF", desired.cfg.cfgVer);
   bellsActive = active;
 }
 
@@ -447,7 +467,7 @@ static void onMqttMessage(char *topic, byte *payload, unsigned int len) {
     c.cfgVer        = doc["version"] | 1;
     c.reportPeriodS = doc["reportPeriodS"] | COLLAR_REPORT_PERIOD_S;
     c.nearDistM     = doc["nearDistM"] | 15;
-    c.bellEnabled   = (doc["bellEnabled"] | true) ? 1 : 0;
+    c.bellEnabled   = (doc["bellEnabled"] | true) ? VF_BELLS_ON : VF_BELLS_OFF;
     c.cueMaxS       = doc["cueMaxS"] | 20;
     c.cuePauseS     = doc["cuePauseS"] | 10;
     c.maxEpisodes   = doc["maxEpisodes"] | 5;
@@ -526,7 +546,7 @@ static void addRecord(JsonArray arr, const RxRecord &r) {
 
 static void publishStatus() {
   JsonDocument d;
-  const uint16_t mv = batteryMv();
+  const uint16_t mv = gwBattMv();
 #if CLOUD_FORMAT_REBELL
   d["type"]      = "gateway_position";        // website shows the gateway on the map
   d["deviceId"]  = GATEWAY_ID;
@@ -541,6 +561,13 @@ static void publishStatus() {
     d["sats"] = gnss.satellites.value();
   } else
 #endif
+  if (savedLat != 0 || savedLon != 0) {           // no fix yet: last known position (gateway doesn't move)
+    d["gpsValid"] = true;
+    d["posSource"] = "saved";
+    JsonObject loc = d["location"].to<JsonObject>();
+    loc["latitude"]  = serialized(String(savedLat, 7));
+    loc["longitude"] = serialized(String(savedLon, 7));
+  } else
   {
     d["gpsValid"]  = (GATEWAY_LAT != 0.0 || GATEWAY_LON != 0.0);
     if (GATEWAY_LAT != 0.0 || GATEWAY_LON != 0.0) {
@@ -629,11 +656,11 @@ static void publishRebell(const RxRecord &r) {
     case VF_EVT_EXIT:
       e["eventType"] = "boundary_breach";
       snprintf(title, sizeof(title), "Virtual fence crossed · %s", cow);
-      snprintf(desc, sizeof(desc), "%d m outside. Bell cue started on the collar.", -p.fenceDistM);
+      snprintf(desc, sizeof(desc), "%d m outside the fence. The bell is ringing.", -p.fenceDistM);
       break;
     case VF_EVT_RETURN:
       snprintf(title, sizeof(title), "%s back inside", cow);
-      snprintf(desc, sizeof(desc), "Returned inside the fence. Bell locked.");
+      snprintf(desc, sizeof(desc), "Back inside the fence. The bell stopped.");
       break;
     case VF_EVT_ESCAPED:
       snprintf(title, sizeof(title), "%s escaped – fetch the cow", cow);
@@ -641,7 +668,7 @@ static void publishRebell(const RxRecord &r) {
       break;
     case VF_EVT_LOW_BATT:
       snprintf(title, sizeof(title), "Low battery · %s", cow);
-      snprintf(desc, sizeof(desc), "%u mV", p.battMv);
+      snprintf(desc, sizeof(desc), "Collar battery at %u %% (%.2f V). Charge or swap it soon.", batteryPercent(p.battMv), p.battMv / 1000.0);
       break;
     default:
       snprintf(title, sizeof(title), "%s started", cow);
@@ -655,37 +682,62 @@ static void publishRebell(const RxRecord &r) {
 }
 
 // Screen:
-//   G  WiFi ok  MQTT ok     t=178s
-//   Collars: 2
-//   FIX 9 used  +-8 m
-//   46.53902 N  6.62114 E
+//   Gateway  Collars: 2
+//   WiFi ok  LoRa ok
+//   SAT 9
+//   Battery 80 %
+// "WiFi ok" = connected to the hotspot AND to the website's broker ("WiFi web--" if only the
+// hotspot works). "LoRa ok" = radio running and a collar heard in the last 30 s.
+// Gateway battery, measured at start-up and then every 10 minutes.
+static uint16_t gwBattMv() {
+  static uint16_t mv = 0;
+  static uint32_t readMs = 0;
+  if (!mv || millis() - readMs > 600000UL) { mv = batteryMv(); readMs = millis(); }
+  return mv;
+}
+
 static void showStatus() {
-  const uint32_t up = millis() / 1000;
+  const bool wifi = WiFi.status() == WL_CONNECTED;
+  uint32_t lastHeard = 0;
+  for (int i = 1; i < VF_MAX_COLLARS; i++)
+    if (collarSeenMs[i] && (!lastHeard || millis() - collarSeenMs[i] < millis() - lastHeard)) lastHeard = collarSeenMs[i];
+  const bool heard = lastHeard && millis() - lastHeard < 30000UL;
   display.clear();
   display.setTextAlignment(TEXT_ALIGN_LEFT);
-  display.drawString(0, 0, String("G  ") + (WiFi.status() == WL_CONNECTED ? "WiFi ok" : "no WiFi") +
-                           "  " + (mqtt.connected() ? "MQTT ok" : "MQTT --"));
-  display.setTextAlignment(TEXT_ALIGN_RIGHT);
-  display.drawString(128, 0, up < 10000 ? "t=" + String(up) + "s" : "t=" + String(up / 60) + "m");
-  display.setTextAlignment(TEXT_ALIGN_LEFT);
-  display.drawString(0, 14, "Collars: " + String(activeCollars()));
+  display.drawString(0, 0, "Gateway  Collars: " + String(activeCollars()));
+  display.drawString(0, 14, String(!wifi ? "no WiFi" : mqtt.connected() ? "WiFi ok" : "WiFi web--") +
+                            "  " + (!radioOk ? "LoRa FAIL" : heard ? "LoRa ok" : "LoRa ..."));
 #if GATEWAY_GNSS
-  if (gnssFix()) {
-    const double lat = gnss.location.lat(), lon = gnss.location.lng();
-    display.drawString(0, 28, "FIX " + String(gnss.satellites.value()) + " used  +-" + String(gnss.hdop.hdop() * 2.5, 0) + " m");
-    display.drawString(0, 42, String(fabs(lat), 5) + (lat >= 0 ? " N  " : " S  ") + String(fabs(lon), 5) + (lon >= 0 ? " E" : " W"));
-  } else {
-    int best;
-    const int heard = gnssHeard(best);
-    display.drawString(0, 28, "GPS searching... heard " + String(heard));
-    display.drawString(0, 42, gnss.charsProcessed() < 10 ? String("no GNSS data - check module")
-                              : heard == 0 ? String("no satellites - open sky / antenna")
-                              : "best signal " + String(best) + " dB" + (heard < 4 ? "  need 4+" : "  wait..."));
-  }
+  display.drawString(0, 28, "SAT " + String(gnssFix() ? gnss.satellites.value() : 0));
 #else
-  display.drawString(0, 28, "GPS: none (bench gateway)");
+  display.drawString(0, 28, "SAT -  (bench gateway)");
 #endif
+  display.drawString(0, 42, "Battery " + String(batteryPercent(gwBattMv())) + " %");
   display.display();
+}
+
+// Send the position as soon as the first fix arrives, and remember it in NVS
+// (again only if the gateway is moved more than 30 m), so the website shows it at the next start.
+static void trackGatewayFix() {
+#if GATEWAY_GNSS
+  static bool hadFix = false;
+  static uint32_t lastCheck = 0;
+  const bool fix = gnssFix();
+  if (fix && !hadFix) { publishStatusSoon = true; LOG("[gnss] gateway fix %.6f %.6f\n", gnss.location.lat(), gnss.location.lng()); }
+  hadFix = fix;
+  if (!fix || gnss.hdop.hdop() > 5.0 || (lastCheck && millis() - lastCheck < 60000)) return;
+  lastCheck = millis();
+  const double la = gnss.location.lat(), lo = gnss.location.lng();
+  const double dN = (la - savedLat) * 111320.0, dE = (lo - savedLon) * 111320.0 * cos(la * DEG_TO_RAD);
+  if ((savedLat == 0 && savedLon == 0) || dN * dN + dE * dE > 30.0 * 30.0) {
+    savedLat = la; savedLon = lo;
+    prefs.begin("gw", false);
+    prefs.putDouble("lat", la);
+    prefs.putDouble("lon", lo);
+    prefs.end();
+    LOG("[nvs] gateway position saved\n");
+  }
+#endif
 }
 
 static void cloudTask(void *) {
@@ -696,7 +748,7 @@ static void cloudTask(void *) {
   uint32_t lastBatch = millis(), lastStatus = 0, lastShow = 0;
 
   for (;;) {
-    if (millis() - lastShow > 2000) { showStatus(); lastShow = millis(); }
+    if (millis() - lastShow > 2000) { trackGatewayFix(); showStatus(); lastShow = millis(); }
     if (!wifiUp() || !mqttUp()) { vTaskDelay(pdMS_TO_TICKS(1000)); continue; }   // records stay queued
     static bool ntpStarted = false;
     if (!ntpStarted) { configTzTime(GW_TIMEZONE, "pool.ntp.org", "time.google.com"); ntpStarted = true; }
