@@ -4,6 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f7f8f5">
+  <link rel="icon" type="image/png" sizes="64x64" href="./favicon.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-title" content="ReBell">
   <title>ReBell — Pasture Dashboard & GNSS Base Station</title>
   <link rel="preconnect" href="https://unpkg.com">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
@@ -85,7 +88,7 @@
     <section class="card status-card" id="herd"><div class="card-pad"><div class="card-header"><div><h2 class="section-title">Status</h2><p class="section-sub">Battery and connection of every collar · select a cow to inspect it</p></div><span class="count" id="herd-count">6 cows</span></div><div class="herd-tools"><input class="search" id="search-cows" placeholder="Search name or device ID…" aria-label="Search herd"></div><div class="herd-list" id="herd-list"></div></div></section>
     <section class="card bells-card" id="bells"><div class="card-pad"><div class="card-header"><div><h2 class="section-title">Bell control</h2><p class="section-sub">Switch the bells for the whole herd or for one cow, and set daily silent hours</p></div><span class="count" id="bells-badge">Bells on</span></div>
       <div class="bell-grid">
-        <div class="bell-box"><div class="bell-box-head"><div><div class="bell-box-title">All bells</div><div class="bell-box-sub" id="herd-bells-sub">Bells may ring when a cow leaves the fence</div></div><label class="switch" title="All bells on/off"><input type="checkbox" id="herd-bells-toggle" checked><span></span></label></div></div>
+        <div class="bell-box"><div class="bell-box-head"><div><div class="bell-box-title">All bells</div><div class="bell-box-sub" id="herd-bells-sub">Bells may ring when a cow leaves the fence</div></div><label class="switch" title="Auto-mode bells on/off"><input type="checkbox" id="herd-bells-toggle" checked><span></span></label></div></div>
         <div class="bell-box"><div class="bell-box-head"><div><div class="bell-box-title">Daily silent hours</div><div class="bell-box-sub" id="sched-sub">Bells off every day in this time window</div></div><label class="switch" title="Silent hours on/off"><input type="checkbox" id="sched-toggle"><span></span></label></div>
           <div class="sched-row"><label>From <input type="time" id="sched-off" value="20:00"></label><label>to <input type="time" id="sched-on" value="06:00"></label><button class="button sm" id="sched-save" type="button">Save times</button></div></div>
       </div>
@@ -208,6 +211,56 @@ function showToast(message,warning=false){const area=document.getElementById('to
 // Bell chimes are synthesized locally with Web Audio: no audio asset or network needed.
 // Browsers require a user gesture before sound can play, so alerts start muted.
 let bellSoundEnabled=false, audioContext=null, lastBellAt=0;
+let bellAudio=null, bellAudioMode=false, preferBellAudio=false, bellAudioBusy=false;
+let bellAudioUrls={};
+// HTML5 audio fallback, with the same locally synthesized bell sound.
+// Use one reusable media element so the user's initial tap can unlock it.
+function bellWavUrl(doubleStrike){
+  const key=doubleStrike?'alert':'info';
+  if(bellAudioUrls[key])return bellAudioUrls[key];
+  const rate=22050, count=Math.ceil(rate*(doubleStrike?1.8:1.5));
+  const bytes=new Uint8Array(44+2*count), v=new DataView(bytes.buffer);
+  function textAt(at,text){for(let i=0;i<text.length;i++)bytes[at+i]=text.charCodeAt(i);}
+  textAt(0,'RIFF');v.setUint32(4,36+2*count,true);textAt(8,'WAVE');
+  textAt(12,'fmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);
+  v.setUint16(22,1,true);v.setUint32(24,rate,true);v.setUint32(28,rate*2,true);
+  v.setUint16(32,2,true);v.setUint16(34,16,true);textAt(36,'data');v.setUint32(40,2*count,true);
+  const partials=[[523.25,1],[731,0.42],[1189,0.22],[1631,0.13],[2157,0.07]];
+  function strikeAt(t,strength){
+    if(t<0)return 0;
+    return partials.reduce((sum,[f,a],i)=>{
+      const duration=1+i*0.12;
+      if(t>=duration)return sum;
+      const peak=0.105*a*strength;
+      const envelope=t<0.009?0.0001*Math.pow(peak/0.0001,t/0.009):peak*Math.pow(0.0001/peak,(t-0.009)/(duration-0.009));
+      return sum+Math.sin(2*Math.PI*f*t)*envelope;
+    },0);
+  }
+  for(let i=0;i<count;i++){
+    const t=i/rate, sample=strikeAt(t,1)+(doubleStrike?strikeAt(t-0.26,0.75):0);
+    v.setInt16(44+2*i,Math.round(Math.max(-1,Math.min(1,sample))*32767),true);
+  }
+  bellAudioUrls[key]=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}));
+  return bellAudioUrls[key];
+}
+function getBellAudio(){
+  if(!bellAudio){
+    bellAudio=new Audio();bellAudio.preload='auto';
+    bellAudio.setAttribute('playsinline','');
+  }
+  return bellAudio;
+}
+function playHtmlBell(type){
+  const audio=getBellAudio(), url=bellWavUrl(type==='alert');
+  if(audio.src!==url)audio.src=url;
+  else {try{audio.currentTime=0;}catch(e){}}
+  return Promise.resolve(audio.play());
+}
+function bellPlaybackBlocked(){
+  bellSoundEnabled=false;updateBellButton();
+  showToast('Sound blocked. Tap Bell alerts to enable sound again.',true);
+}
+
 function updateBellButton(){
   const button=document.getElementById('sound-toggle');
   button.classList.toggle('active',bellSoundEnabled);
@@ -217,9 +270,18 @@ function updateBellButton(){
 }
 function playBellChime(type='info',force=false){
   if(!bellSoundEnabled&&!force)return;
-  if(!audioContext||audioContext.state!=='running')return;
   const timestamp=performance.now();
   if(!force&&timestamp-lastBellAt<650)return; // Avoid overlapping chimes from burst events.
+  if(bellAudioMode){
+    lastBellAt=timestamp;
+    try{playHtmlBell(type).catch(()=>{if(bellSoundEnabled)bellPlaybackBlocked();});}
+    catch(e){if(bellSoundEnabled)bellPlaybackBlocked();}
+    return;
+  }
+  if(!audioContext||audioContext.state!=='running'){
+    if(bellSoundEnabled){preferBellAudio=true;bellPlaybackBlocked();}
+    return;
+  }
   lastBellAt=timestamp;
   const t=audioContext.currentTime+0.025;
   function strike(start,strength){
@@ -245,17 +307,35 @@ function playBellChime(type='info',force=false){
   if(type==='alert')strike(t+0.26,0.75); // Two strikes distinguish breaches from normal activity.
 }
 async function toggleBellAlerts(){
-  if(bellSoundEnabled){bellSoundEnabled=false;updateBellButton();showToast('ReBell activity chimes muted.');return;}
+  if(bellAudioBusy)return;
+  if(bellSoundEnabled){
+    bellSoundEnabled=false;if(bellAudio)bellAudio.pause();
+    updateBellButton();showToast('ReBell activity chimes muted.');return;
+  }
+  bellAudioBusy=true;
   const AudioContextClass=window.AudioContext||window.webkitAudioContext;
-  if(!AudioContextClass){showToast('This browser does not support sound notifications.',true);return;}
+  // On iOS prefer a normal audio element; elsewhere retain Web Audio.
+  const isiOS=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
   try{
-    if(!audioContext)audioContext=new AudioContextClass();
-    // resume() is invoked directly in the click handler for browser autoplay policies.
-    if(audioContext.state!=='running')await audioContext.resume();
-    if(audioContext.state!=='running')throw new Error('Audio context unavailable');
-    bellSoundEnabled=true;updateBellButton();playBellChime('info',true);
+    if(isiOS||preferBellAudio||!AudioContextClass){
+      bellAudioMode=true;
+      // Called directly by the button's click, before any await.
+      await playHtmlBell('info');
+      lastBellAt=performance.now();
+      bellSoundEnabled=true;updateBellButton();
+    }else{
+      bellAudioMode=false;
+      if(!audioContext)audioContext=new AudioContextClass();
+      if(audioContext.state!=='running')await audioContext.resume();
+      if(audioContext.state!=='running')throw new Error('Audio context unavailable');
+      bellSoundEnabled=true;updateBellButton();playBellChime('info',true);
+    }
     showToast('Bell alerts enabled. New activities will ring.');
-  }catch(err){bellSoundEnabled=false;updateBellButton();showToast('Sound blocked by the browser; try enabling it again.',true);}
+  }catch(err){
+    // If Web Audio fails, the next tap unlocks HTML audio with a fresh gesture.
+    if(!bellAudioMode)preferBellAudio=true;
+    bellPlaybackBlocked();
+  }finally{bellAudioBusy=false;}
 }
 function addEvent(title,description,type='info',cowId=null,popKey=null){if(type==='alert'||type==='warning')showAlert(title,description,type,popKey);events.unshift({title,description,type,cowId,time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})});events=events.slice(0,45);renderEvents();playBellChime(type);}
 
@@ -263,7 +343,7 @@ function renderEvents(){const el=document.getElementById('event-list');el.innerH
 function renderStatistics(){const valid=cows.filter(hasPosition);const outside=valid.filter(c=>!insideFence(c)).length;const online=dataMode==='LIVE'?(liveConnected&&(liveSource!=='MQTT'||gatewayOnline!==false)?cows.filter(c=>Date.now()-(c.lastSeen||0)<60000).length:0):cows.length;document.getElementById('stat-total').textContent=cows.length;document.getElementById('stat-inside').textContent=valid.length-outside;document.getElementById('stat-alerts').textContent=outside;document.getElementById('stat-online').textContent=online;document.getElementById('side-count').textContent=outside;document.getElementById('map-animals').textContent=`${cows.length} animals`;document.getElementById('herd-count').textContent=`${cows.length} cows`;}
 function renderDetails(){
  const c=cowById(selectedId);document.getElementById('device-source').textContent=dataMode==='LIVE'?'Gateway USB':'LoRa mock';
- const note=document.getElementById('hardware-note');note.innerHTML=dataMode==='LIVE'?'<strong>Live hardware:</strong> A command is sent over USB. ACK means gateway accepted it; telemetry must confirm actual motor/clapper position.':'<strong>Demo behavior:</strong> Auto releases clapper outside the fence and locks it inside (simulation only).';
+ const note=document.getElementById('hardware-note');note.innerHTML=dataMode==='LIVE'?'<strong>Live hardware:</strong> Silent and Sound stay selected until another mode is chosen. ACK means gateway accepted the command; telemetry reports the collar state.':'<strong>Demo behavior:</strong> Auto follows the fence. Silent and Sound stay selected until changed (simulation only).';
  const locate=document.getElementById('detail-locate-button');locate.disabled=!hasPosition(c);
  if(!c){document.getElementById('detail-name').textContent='Awaiting telemetry';document.getElementById('detail-id').textContent='No live animals received';document.getElementById('detail-status').textContent='NO DATA';document.getElementById('detail-status').className='status-chip';
   for(const id of ['detail-location','detail-clapper','detail-battery','detail-coordinates','detail-gps-raw','detail-signal-raw'])document.getElementById(id).textContent='—';
@@ -389,7 +469,7 @@ function initMap(){if(typeof L==='undefined'){initFallbackMap();return;}map=L.ma
 async function commandSound(mode){return sendCowMode(selectedId,mode);}
 async function sendCowMode(id,mode){const c=cowById(id);if(!c)return;if(dataMode==='DEMO'){c.mode=mode;renderAll();addEvent(`${c.name} · ${mode.toLowerCase()} command`,`Demo command accepted for ${c.id}; no physical actuator connected.`, 'command',c.id);showToast(`${c.name}: ${mode} mode (simulation only)`);return;}
  if(!liveConnected){showToast('Connect a USB or Wi-Fi gateway first.',true);return;}
- try{const cmd=liveSource==='MQTT'?mqttSend('cmd/sound',{type:'command',commandId:newCommandId('cmd'),deviceId:c.id,action:'SET_SOUND_MODE',mode}):(await api('/api/command',{deviceId:c.id,mode})).result;pendingCommands.set(cmd.commandId,{deviceId:c.id,mode,at:Date.now()});if(mode!=='SOUND')c.pendingMode=mode;renderBells();addEvent('Command sent',`${c.id}: ${mode}. Awaiting gateway ACK; no actuation confirmed.`, 'command',c.id);showToast(`Command sent to gateway (${mode}); waiting for ACK.`);}catch(e){showToast(e.message,true);}}
+ try{const cmd=liveSource==='MQTT'?mqttSend('cmd/sound',{type:'command',commandId:newCommandId('cmd'),deviceId:c.id,action:'SET_SOUND_MODE',mode}):(await api('/api/command',{deviceId:c.id,mode})).result;pendingCommands.set(cmd.commandId,{deviceId:c.id,mode,at:Date.now()});c.pendingMode=mode;c.pendingAt=Date.now();renderBells();addEvent('Command sent',`${c.id}: ${mode}. Awaiting gateway ACK; no actuation confirmed.`, 'command',c.id);showToast(`Command sent to gateway (${mode}); waiting for ACK.`);}catch(e){showToast(e.message,true);}}
 function simulateStep(){if(dataMode!=='DEMO'||!isPlaying)return;const before=new Map(cows.map(c=>[c.id,insideFence(c)]));cows.forEach(c=>{const step=.000035*speed;const candidate={lat:c.lat+((Math.random()-.5)*step),lng:c.lng+((Math.random()-.5)*step*1.4)};if(insideFence(candidate)){c.lat=candidate.lat;c.lng=candidate.lng;}c.gpsAccuracy=clamp(c.gpsAccuracy+(Math.random()-.5)*.2,1.5,7);});checkFenceTransitions(before);renderAll();}
 function simulateBreach(){
  if(dataMode!=='DEMO'){showToast('Simulate breach is only available in Simulation mode.',true);return;}
@@ -432,12 +512,13 @@ const COW_NAMES=['Maple','Clover','Daisy','Bella','Luna','Moka','Rosie','Hazel',
 function cowNameFor(id,given){if(typeof given==='string'&&given.trim())return given.trim().slice(0,24);const m=String(id).match(/(\d+)\s*$/);if(!m)return id;const n=parseInt(m[1],10);return n>=1?COW_NAMES[(n-1)%COW_NAMES.length]+(n>COW_NAMES.length?' '+Math.ceil(n/COW_NAMES.length):''):id;}
 function handleTelemetry(pkt){const id=pkt.deviceId||pkt.id;const loc=pkt.location||{};const lat=loc.latitude??pkt.latitude,lng=loc.longitude??pkt.longitude;if(typeof id!=='string')return;const valid=pkt.gpsValid!==false&&Number.isFinite(lat)&&Number.isFinite(lng)&&Math.abs(lat)<=90&&Math.abs(lng)<=180; if(pkt.gpsValid!==false&&!valid)return;const old=cowById(id);const previouslyInside=hasPosition(old)?insideFence(old):null;
  const c=old||{id,name:cowNameFor(id,pkt.name),lat,lng,battery:null,gpsAccuracy:0,rssi:null,mode:'UNKNOWN',gpsValid:true,clapperState:'UNKNOWN'};if(!old){cows.push(c);cows.sort((a,b)=>cowNo(a)-cowNo(b));try{if(valid&&map&&map.getBounds&&!map.getBounds().contains([lat,lng])){map.setView([lat,lng],17);addEvent(`${c.name} is far from the map view`,'Map moved to its position. Draw a fence there with Draw boundary.','info',c.id);}}catch(_){}}c.lat=valid?lat:null;c.lng=valid?lng:null;c.lastSeen=Date.now()-Math.max(0,Number.isFinite(pkt.rxAgeMs)?pkt.rxAgeMs:0);c.gpsValid=valid;
+ if(pkt.batteryPercent===null)c.battery=null;
  if(Number.isFinite(pkt.batteryPercent??pkt.battery))c.battery=clamp(Math.round(pkt.batteryPercent??pkt.battery),0,100);
  if(Number.isFinite(loc.accuracyM??pkt.gpsAccuracy))c.gpsAccuracy=loc.accuracyM??pkt.gpsAccuracy;
  if(Number.isFinite(pkt.rssiDbm??pkt.rssi))c.rssi=pkt.rssiDbm??pkt.rssi;
  if(Number.isFinite(pkt.sats))c.sats=pkt.sats;
  if(['AUTO','SILENT','SOUND'].includes(pkt.soundMode??pkt.mode))c.mode=pkt.soundMode??pkt.mode;
- if(c.pendingMode&&(c.mode===c.pendingMode||(c.pendingMode==='AUTO'&&c.mode==='SOUND')))delete c.pendingMode;
+ if(c.pendingMode){if(c.mode===c.pendingMode){showToast(`${c.name}: collar confirmed ${c.mode}.`);addEvent('Collar confirmed command',`${c.id}: ${c.mode}.`,'command',c.id);delete c.pendingMode;}else if(Date.now()-(c.pendingAt||0)>65000){addEvent('Collar did not confirm command',`${c.id}: ${c.pendingMode} was not confirmed within a minute.`,'warning',c.id);delete c.pendingMode;}}
  if(['LOCKED','RELEASED','UNKNOWN'].includes(pkt.clapperState))c.clapperState=pkt.clapperState;
  if(selectedId===null)selectedId=id;if(pkt.simulated===true){document.getElementById('source-badge').innerHTML=`<span class="dot"></span> ${liveSource==='MQTT'?'WI-FI':'USB'} TEST DATA`;document.getElementById('footer-source').textContent=`${liveSource==='MQTT'?'Wi-Fi':'USB'} test sketch / synthetic positions (not real GPS)`;}
  if(c.gpsValid&&fence.length>=3){const nowInside=insideFence(c),d=fenceDistM(c),who=`Cow ${cowNo(c)} (${id})`;if(!nowInside){c.nearFence=false;clearAlert('near-'+id);if(previouslyInside!==false)addEvent(`${c.name} is outside the fence`,`${who} is ${Math.max(1,Math.round(d))} m outside the fence. The bell is ringing.`,'alert',id,'out-'+id);}else{if(previouslyInside===false){clearAlert('out-'+id);addEvent(`${c.name} is back inside`,`${who} returned inside the fence.`,'info',id);showAlert(`${c.name} is back inside`,`${who} returned inside the fence.`,'info','back-'+id,8000);}if(d<NEAR_FENCE_M&&!c.nearFence){c.nearFence=true;addEvent(`${c.name} is near the fence`,`${who} is ${d<1?'less than 1':Math.round(d)} m from the fence.`,'warning',id,'near-'+id);}else if(d>=NEAR_FENCE_M+2&&c.nearFence){c.nearFence=false;clearAlert('near-'+id);}}}
@@ -457,7 +538,7 @@ function handleGatewayPosition(pkt){
 function handleBridgePacket(p){if(dataMode!=='LIVE'||!p||typeof p!=='object')return;if(p.type==='gateway_position')handleGatewayPosition(p);
  else if(p.type==='telemetry')handleTelemetry(p);
  else if(p.type==='event'){if(['boundary_breach','exit','return','low_batt'].includes(p.eventType))return;const severity=p.severity==='alert'||p.eventType==='boundary_breach'?'alert':'info';addEvent(String(p.title||p.eventType||'Hardware activity'),String(p.description||p.deviceId||'Gateway event'),severity,p.deviceId||null);}
- else if(p.type==='ack'){const item=pendingCommands.get(p.commandId);if(item){pendingCommands.delete(p.commandId);addEvent(p.status==='accepted'?'Gateway accepted command':'Gateway rejected command',`${item.deviceId} · ${item.mode}: ${p.status||'unknown'}. Physical action not verified.`,p.status==='accepted'?'command':'alert',item.deviceId);showToast(`Gateway ACK: ${p.status||'unknown'} (actuation not verified).`);}}
+ else if(p.type==='ack'){const item=pendingCommands.get(p.commandId);if(item){pendingCommands.delete(p.commandId);if(p.status!=='accepted'){const rc=cowById(item.deviceId);if(rc)delete rc.pendingMode;}addEvent(p.status==='accepted'?'Gateway accepted command':'Gateway rejected command',`${item.deviceId} · ${item.mode}: ${p.status||'unknown'}${p.reason?' ('+p.reason+')':''}. Physical action not verified.`,p.status==='accepted'?'command':'alert',item.deviceId);showToast(p.status==='accepted'?'Gateway got the command, waiting for the collar.':`Gateway refused: ${p.reason||p.status||'unknown'}.`,p.status!=='accepted');}}
  else if(p.type==='bridge_status'&&p.status==='disconnected'){liveConnected=false;livePort='';updateConnectionUI();renderAll();}}
 let polling=false;
 async function pollBridge(){if(polling||liveSource==='MQTT')return;polling=true;try{const result=await api(`/api/updates?since=${lastUpdateSequence}`);bridgeAvailable=true;liveConnected=Boolean(result.connected);livePort=result.port||'';if(result.sequence<lastUpdateSequence)lastUpdateSequence=0;for(const item of result.messages){handleBridgePacket(item.packet);}lastUpdateSequence=result.sequence;updateConnectionUI();if(dataMode==='LIVE')renderStatistics();for(const [key,val] of pendingCommands){if(Date.now()-val.at>7000){pendingCommands.delete(key);if(dataMode==='LIVE')addEvent('ACK timeout',`${val.deviceId} · ${val.mode}: no gateway confirmation (delivery unknown).`,'alert',val.deviceId);}}}catch(_){if(bridgeAvailable){liveConnected=false;updateConnectionUI();}bridgeAvailable=false;}finally{polling=false;}}
@@ -503,19 +584,19 @@ function applyGatewayBells(b){herdBells.enabled=b.enabled!==false;herdBells.acti
 function renderBells(){const active=herdBellsActive();const tog=document.getElementById('herd-bells-toggle'),st=document.getElementById('sched-toggle'),off=document.getElementById('sched-off'),on=document.getElementById('sched-on');
  tog.checked=herdBells.enabled;st.checked=herdBells.schedule.enabled;if(document.activeElement!==off)off.value=herdBells.schedule.off;if(document.activeElement!==on)on.value=herdBells.schedule.on;
  const silent=herdBells.enabled&&!active;
- document.getElementById('herd-bells-sub').textContent=!herdBells.enabled?'All bells off · collars only report positions':silent?`On, but silent hours now (until ${herdBells.schedule.on})`:'Bells may ring when a cow leaves the fence';
- document.getElementById('sched-sub').textContent=herdBells.schedule.enabled?`Bells off every day ${herdBells.schedule.off}–${herdBells.schedule.on}`+(herdBells.clock?` · gateway clock ${herdBells.clock}`:''):'Off · bells follow the switch on the left all day';
+ document.getElementById('herd-bells-sub').textContent=!herdBells.enabled?'Auto-mode bells off · manual modes unchanged':silent?`Auto-mode silent hours (until ${herdBells.schedule.on})`:'Auto-mode bells may ring when a cow leaves the fence';
+ document.getElementById('sched-sub').textContent=herdBells.schedule.enabled?`Bells off every day ${herdBells.schedule.off}–${herdBells.schedule.on}`+(herdBells.clock?` · gateway clock ${herdBells.clock}`:''):'Off · Auto mode follows the switch on the left all day';
  const badge=document.getElementById('bells-badge');badge.textContent=active?'Bells on':silent?'Silent hours':'Bells off';
  document.getElementById('bells-note').textContent=dataMode==='LIVE'?(liveSource==='MQTT'&&liveConnected?'Runs on the gateway, so it also works when this page is closed. Collars switch at their next report.':'Connect the Wi-Fi gateway to change the bells.'):'Simulation: changes apply to the demo cows only.';
  const can=dataMode!=='LIVE'||(liveSource==='MQTT'&&liveConnected);[tog,st,off,on,document.getElementById('sched-save')].forEach(el=>el.disabled=!can);
- document.getElementById('bell-cows').innerHTML=cows.length?cows.map((c,i)=>{const ring=stateFor(c).clapper==='RELEASED';const want=c.pendingMode||c.mode;const allowed=want!=='SILENT';return `<div class="bell-cow ${ring?'ringing':''}"><span class="herd-num ${stateFor(c).outside?'out':''}">${cowNo(c)}</span><span><span class="herd-name">${escapeHTML(c.name)}</span><span class="herd-id" style="display:block">${escapeHTML(c.id)} · ${allowed?'bell on':'bell off'}${c.pendingMode?' · waiting for collar':''}</span></span>${soundCell(c)}<button class="button sm ring-btn" data-ring="${escapeHTML(c.id)}" type="button" ${can?'':'disabled'} title="Ring this bell now for about a minute">♫ Ring now</button><label class="switch" title="Bell on/off for ${escapeHTML(c.name)}"><input type="checkbox" data-cowbell="${escapeHTML(c.id)}" ${allowed?'checked':''} ${can?'':'disabled'}><span></span></label></div>`;}).join(''):'<div class="empty">No animals yet</div>';
+ document.getElementById('bell-cows').innerHTML=cows.length?cows.map((c,i)=>{const ring=stateFor(c).clapper==='RELEASED';const want=c.pendingMode||c.mode;const allowed=want!=='SILENT';return `<div class="bell-cow ${ring?'ringing':''}"><span class="herd-num ${stateFor(c).outside?'out':''}">${cowNo(c)}</span><span><span class="herd-name">${escapeHTML(c.name)}</span><span class="herd-id" style="display:block">${escapeHTML(c.id)} · ${allowed?'bell on':'bell off'}${c.pendingMode?' · waiting for collar':''}</span></span>${soundCell(c)}<button class="button sm ring-btn" data-ring="${escapeHTML(c.id)}" type="button" ${can?'':'disabled'} title="Release this bell until another mode is selected">♫ Sound</button><label class="switch" title="Bell on/off for ${escapeHTML(c.name)}"><input type="checkbox" data-cowbell="${escapeHTML(c.id)}" ${allowed?'checked':''} ${can?'':'disabled'}><span></span></label></div>`;}).join(''):'<div class="empty">No animals yet</div>';
  document.querySelectorAll('[data-cowbell]').forEach(el=>el.addEventListener('change',()=>sendCowMode(el.dataset.cowbell,el.checked?'AUTO':'SILENT')));
  document.querySelectorAll('[data-ring]').forEach(el=>el.addEventListener('click',()=>sendCowMode(el.dataset.ring,'SOUND')));}
 function sendBells(){const plan={enabled:herdBells.enabled,schedule:{...herdBells.schedule}};
- if(dataMode!=='LIVE'){herdBells.fromGateway=false;renderAll();addEvent('Bells updated',plan.enabled?(plan.schedule.enabled?`Bells on, silent ${plan.schedule.off}–${plan.schedule.on}`:'All bells on'):'All bells off','command');return;}
+ if(dataMode!=='LIVE'){herdBells.fromGateway=false;renderAll();addEvent('Bells updated',plan.enabled?(plan.schedule.enabled?`Bells on, silent ${plan.schedule.off}–${plan.schedule.on}`:'Auto-mode bells on'):'Auto-mode bells off','command');return;}
  if(!(liveSource==='MQTT'&&liveConnected)){showToast('Connect the Wi-Fi gateway to change the bells.',true);renderBells();return;}
  try{const cmd=mqttSend('cmd/bells',{type:'bells',commandId:newCommandId('bel'),...plan},true);pendingCommands.set(cmd.commandId,{deviceId:'ALL',mode:'BELLS',at:Date.now()});
-  addEvent('Bell settings sent',plan.enabled?(plan.schedule.enabled?`All bells on · silent hours ${plan.schedule.off}–${plan.schedule.on}`:'All bells on · no silent hours'):'All bells off','command');showToast('Bell settings sent to the gateway.');}catch(e){showToast(e.message,true);}}
+  addEvent('Bell settings sent',plan.enabled?(plan.schedule.enabled?`Auto-mode bells on · silent hours ${plan.schedule.off}–${plan.schedule.on}`:'Auto-mode bells on · no silent hours'):'Auto-mode bells off','command');showToast('Bell settings sent to the gateway.');}catch(e){showToast(e.message,true);}}
 function setupBells(){document.getElementById('herd-bells-toggle').addEventListener('change',e=>{herdBells.enabled=e.target.checked;sendBells();});
  document.getElementById('sched-toggle').addEventListener('change',e=>{herdBells.schedule.enabled=e.target.checked;sendBells();});
  document.getElementById('sched-save').addEventListener('click',()=>{const off=document.getElementById('sched-off').value,on=document.getElementById('sched-on').value;if(minutesOf(off)===null||minutesOf(on)===null||off===on){showToast('Choose two different times.',true);return;}herdBells.schedule.off=off;herdBells.schedule.on=on;sendBells();});
