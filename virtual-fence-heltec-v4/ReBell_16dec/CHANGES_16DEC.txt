@@ -1,0 +1,15 @@
+ReBell 16 Dec - OFF to ON directly, and cow names. Built on ReBell_Updated + soundfix. Upload BOTH sketches and website/index.html.
+
+- Edit name on the website -> gateway (keeps it in flash) -> LoRa -> collar (keeps it in flash, shows it on its screen).
+- The gateway repeats the name until the collar confirms it (at most 20 times, again after a collar restart).
+- The gateway sends the name to every open website, so all phones show the same name.
+- Max 24 bytes per name; long names use smaller letters on the screen. Empty name = built-in name.
+- ON works straight from OFF. The website switches the collar to AUTO and ON in one go (also works with older boards);
+  the gateway repeats ON until the collar confirms, at most 60 s. AUTO now also stops a bell that rings because of ON.
+- The gateway answers each collar about every 8 s (was 24 s), so a few lost messages no longer start the collar's fail-safe.
+- Collar screen: satellite count ("SAT 0") removed. Line 2 says GPS OFF, or GPS ON with INSIDE / OUTSIDE and the distance.
+- Collar: the motor releases the bell for up to 3 s (was 2.5 s). Clamping (max 7 s) and the 1.2 A stop are unchanged.
+- Unchanged: fence, radio settings, Wi-Fi settings. Old and new boards can still talk to each other.
+
+CHECKED: both sketches compile (esp32 core 3.3.4, RadioLib 8.0.0, Heltec V3 board profile); name transfer simulated with
+lost messages; website tested in a browser with a simulated gateway. NOT tested on real boards.

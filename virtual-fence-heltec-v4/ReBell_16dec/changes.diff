@@ -1,0 +1,473 @@
+--- original/common/protocol.h
++++ updated/common/protocol.h
+@@ -79,4 +79,5 @@
+ #define VF_FLAG_LOW_BATT    0x04
+ #define VF_FLAG_NO_FENCE    0x08
++#define VF_FLAG_MOTOR_UNKNOWN 0x80 // commanded clapper state unavailable
+ #define VF_FLAG_ZONE_SHIFT  4       // zone stored in bits 4..6
+ 
+--- original/vf_collar/config.h
++++ updated/vf_collar/config.h
+@@ -62,5 +62,9 @@
+ // 0 = don't move the motor at power-up (start the test with the bell clamped by hand).
+ // 1 = clamp for MOTOR_SILENCE_MS at power-up (pushes against the end if it's already clamped!).
+-#define MOTOR_MOVE_AT_BOOT  0
++#define MOTOR_MOVE_AT_BOOT  0  // legacy option; calibration now runs on cold boot
++#define CALIBRATION_RELEASE_MS 700
++#define LORA_FAILSAFE_MS 60000UL
++#define NO_GPS_REPORT_MS 4000UL
++#define OLED_REFRESH_MS 1000UL
+ 
+ // ------------------------------------------------------------- battery ------
+@@ -111,5 +115,5 @@
+                                       // at SF8 = 11 % airtime, over the 10 % legal limit
+                                       // (must be a multiple of 0.4 s and divide DEF_REPORT_PERIOD_S)
+-#define ZONE_HYSTERESIS_M     3       // must be 3 m back inside to count as returned
++#define ZONE_HYSTERESIS_M     1       // must be 1 m back inside to count as returned
+ #define OUTSIDE_CONFIRM_FIXES 2       // consecutive outside fixes before the bell
+ #define LOW_BATT_PCT          20      // battery warning to the website below 20 %
+--- original/vf_collar/protocol.h
++++ updated/vf_collar/protocol.h
+@@ -79,4 +79,5 @@
+ #define VF_FLAG_LOW_BATT    0x04
+ #define VF_FLAG_NO_FENCE    0x08
++#define VF_FLAG_MOTOR_UNKNOWN 0x80 // commanded clapper state unavailable
+ #define VF_FLAG_ZONE_SHIFT  4       // zone stored in bits 4..6
+ 
+--- original/vf_collar/vf_collar.ino
++++ updated/vf_collar/vf_collar.ino
+@@ -56,5 +56,5 @@
+ struct PendingEvent { uint8_t event, seq, tries; };
+ 
+-#define STATE_MAGIC 0xC0FFEE05
++#define STATE_MAGIC 0xC0FFEE06
+ struct RtcState {
+   uint32_t magic;
+@@ -79,4 +79,6 @@
+   uint32_t txCount, rxCount;
+   uint8_t  mode;               // VfBellMode chosen by the farmer
++  bool failsafeActive, linkSeen, motorKnown, calibrationFault;
++  uint64_t elapsedAtWake, lastGatewayRx;
+ };
+ 
+@@ -94,5 +96,16 @@
+ static uint32_t battReadMs = 0;
+ static uint32_t soundUntilMs = 0;               // "ring now" from the website, 0 = off
+-static uint32_t lastRxMs = 0;                  // last message from the gateway (it answers at least every 20 s)
++static uint64_t elapsedMs() {
++  // Extend millis across wraparound within an awake session as well as deep sleep.
++  static uint32_t prev = 0;
++  static uint64_t wraps = 0;
++  const uint32_t now = millis();
++  if (now < prev) wraps += 0x100000000ULL;
++  prev = now;
++  return st.elapsedAtWake + wraps + now;
++}
++static bool linkFresh() { return st.linkSeen && elapsedMs() - st.lastGatewayRx < LORA_FAILSAFE_MS; }
++static uint32_t nextUnslottedMs = 0;
++static bool motorBusy = false;
+ static volatile bool radioIrq = false;
+ static void IRAM_ATTR onRadioIrq() { radioIrq = true; }
+@@ -135,5 +148,5 @@
+ static void showStatus();
+ static uint32_t motorScreenUntilMs = 0;   // motor screens stay up this long before the status screen returns
+-#define MOTOR_SCREEN_HOLD_MS 5000
++#define MOTOR_SCREEN_HOLD_MS 1000
+ 
+ // Battery voltage, measured at start-up and then every 10 minutes (BATT_CHECK_MS).
+@@ -166,5 +179,5 @@
+ #if VF_DEBUG
+   static uint32_t lastShow = 0;                // keep the screen live while searching / waiting
+-  if (millis() - lastShow > 2000) { lastShow = millis(); showStatus(); }
++  if (!motorBusy && millis() - lastShow >= OLED_REFRESH_MS) { lastShow = millis(); showStatus(); }
+ #endif
+ }
+@@ -249,7 +262,8 @@
+ // Returns false if the move was refused (no sensor / current already high): the bell
+ // state is then unchanged and setBell() tries again on a later loop.
+-static bool motorMove(bool ring) {
++static bool motorMove(bool ring, uint32_t overrideMs = 0);
++static bool motorMove(bool ring, uint32_t overrideMs) {
+   const uint32_t full = 255UL * MOTOR_DUTY_PCT / 100;
+-  const uint32_t runMs = ring ? MOTOR_RELEASE_MS : MOTOR_SILENCE_MS;
++  const uint32_t runMs = overrideMs ? overrideMs : (ring ? MOTOR_RELEASE_MS : MOTOR_SILENCE_MS);
+   // pause between two moves (direction change), as in the bench test
+   while (motorStopMs && millis() - motorStopMs < MOTOR_REVERSE_DELAY_MS) { feedGps(); delay(2); }
+@@ -294,4 +308,5 @@
+   LOG("[motor] ON %s for %u ms\n", ring ? "release (ring)" : "clamp (silent)", (unsigned)runMs);
+ 
++  motorBusy = true;
+   const uint32_t t0 = millis();
+   while (millis() - t0 < runMs) {
+@@ -322,4 +337,5 @@
+   }
+   motorStop();
++  motorBusy = false;
+   motorStopMs = millis();
+   const uint32_t ranMs = millis() - t0;
+@@ -345,14 +361,45 @@
+   motorShow("Motor OFF", ring ? "bell free (ringing)" : "bell clamped (silent)");
+ #endif
++  if (!strcmp(why, "sensor error")) { st.motorKnown = false; return false; }
+   st.servoRing = ring;
++  st.motorKnown = true;  // commanded position, not physical position feedback
+   return true;
+ }
+ 
++// Single sequence per cold boot or loss episode. A fault is latched, never retried in a loop.
++static void calibrateMotor() {
++  st.failsafeActive = true;
++  st.motorKnown = false;
++  soundUntilMs = 0;
++  LOG("[failsafe] calibration start\n");
++  const bool ok = motorMove(true, CALIBRATION_RELEASE_MS) &&
++                  motorMove(false, MOTOR_SILENCE_MS) && motorMove(true, MOTOR_RELEASE_MS);
++  st.calibrationFault = !ok;
++  st.motorKnown = ok;
++  if (ok) {
++    bellOn = true; st.servoRing = true;
++#if VF_BENCH
++    digitalWrite(PIN_LED, HIGH);
++#endif
++  }
++  else { motorStop(); LOG("[failsafe] calibration failed; reset after inspection\n"); }
++  LOG("[failsafe] calibration %s\n", ok ? "done" : "failed");
++}
++
++static void serviceFailsafe() {
++  if (!st.failsafeActive && !linkFresh()) calibrateMotor();
++  if (st.failsafeActive && linkFresh() && !st.calibrationFault) {
++    st.failsafeActive = false;
++    LOG("[failsafe] gateway recovered\n");
++  }
++}
++
+ static bool soundActive() { return soundUntilMs && (int32_t)(soundUntilMs - millis()) > 0; }
+ 
+ static void setBell(bool on) {
++  if (st.failsafeActive || st.calibrationFault || !linkFresh()) return;
+   if (soundActive()) on = true;                                  // farmer pressed "Ring now"
+   else if (on && (cfg.bellEnabled != VF_BELLS_ON || st.mode == VF_MODE_SILENT)) on = false;
+-  if (on == bellOn) return;
++  if (st.motorKnown && on == bellOn) return;
+   bellOn = on;
+ #if VF_BENCH
+@@ -457,5 +504,5 @@
+ // =============================================================================
+ static bool airtimeAllowed(size_t len, bool urgent) {
+-  const uint32_t hour = (uint32_t)(nowEpochMs() / 3600000ULL);
++  const uint32_t hour = (uint32_t)(elapsedMs() / 3600000ULL);  // works without GNSS time
+   if (hour != st.airtimeHour) { st.airtimeHour = hour; st.airtimeMsThisHour = 0; }
+   const uint32_t toa = vfTimeOnAirMs(len);
+@@ -471,5 +518,4 @@
+   if (vfTransmit(buf, len) != RADIOLIB_ERR_NONE) { LOG("[lora] tx fail\n"); return false; }
+   st.txCount++;
+-  const uint32_t rxBefore = st.rxCount;
+   bool acked = false;
+   for (int rx = 0; rx < 10; rx++) {           // ACK, CONFIG and up to 4 FENCE chunks
+@@ -483,9 +529,11 @@
+     if (n == 0 || n > sizeof(in) || radio.readData(in, n) != RADIOLIB_ERR_NONE) break;
+     st.rxCount++;
+-    if (n >= sizeof(VfAck) && in[0] == VF_MSG_ACK && ackSeq >= 0 && ((VfAck *)in)->ackSeq == (uint8_t)ackSeq) acked = true;
++    if (n == sizeof(VfAck) && in[0] == VF_MSG_ACK && ackSeq >= 0) {
++      const VfAck *a = (const VfAck *)in;
++      if (a->h.netId == NET_ID && a->h.deviceId == DEVICE_ID && a->ackSeq == (uint8_t)ackSeq) acked = true;
++    }
+     handleDownlink(in, n);
+   }
+   radio.standby();
+-  if (st.rxCount != rxBefore) lastRxMs = millis() | 1;
+   return acked;
+ }
+@@ -497,4 +545,22 @@
+   if (h->deviceId != DEVICE_ID && h->deviceId != VF_BROADCAST_ID) return;
+ 
++  // Only valid, addressed gateway messages can reset the fail-safe timer.
++  bool valid = false;
++  switch (h->type) {
++    case VF_MSG_ACK: valid = len == sizeof(VfAck); break;
++    case VF_MSG_CONFIG: valid = len == sizeof(VfConfig); break;
++    case VF_MSG_MODE: valid = len == sizeof(VfMode); break;
++    case VF_MSG_FENCE: {
++      if (len < vfFenceChunkLen(0)) break;
++      const VfFenceChunk *c = (const VfFenceChunk *)buf;
++      valid = c->count > 0 && c->count <= VF_FENCE_CHUNK_PTS && len == vfFenceChunkLen(c->count) &&
++              c->totalPts >= 3 && c->totalPts <= VF_MAX_FENCE_POINTS && c->firstIdx + c->count <= c->totalPts;
++      break;
++    }
++    default: break;
++  }
++  if (!valid) return;
++  st.linkSeen = true;
++  st.lastGatewayRx = elapsedMs();
+   switch (h->type) {
+     case VF_MSG_ACK: {
+@@ -567,4 +633,5 @@
+             (batteryPercent(mv) < LOW_BATT_PCT ? VF_FLAG_LOW_BATT : 0) | (fence.valid() ? 0 : VF_FLAG_NO_FENCE) |
+             (st.zone << VF_FLAG_ZONE_SHIFT);
++  if (!st.motorKnown) p.flags |= VF_FLAG_MOTOR_UNKNOWN;
+   p.lat = st.lat; p.lon = st.lon;
+   p.fenceDistM = st.distM;
+@@ -595,5 +662,5 @@
+ // Fast mode: within nearDistM of the fence, outside, or "ring now" active.
+ // GPS every FAST_FIX_INTERVAL_MS and a report every FAST_REPORT_PERIOD_S.
+-static bool fastMode() { return st.zone == VF_ZONE_NEAR || st.zone == VF_ZONE_OUTSIDE || soundActive(); }
++static bool fastMode() { return st.zone == VF_ZONE_NEAR || st.zone == VF_ZONE_OUTSIDE || st.outsideCount > 0 || soundActive(); }
+ 
+ static uint16_t reportPeriodS() {
+@@ -633,8 +700,9 @@
+     st.distM = INT16_MAX;
+     st.zone = VF_ZONE_UNKNOWN;
++    st.outsideCount = 0;
+     setBell(false);
+     return;
+   }
+-  if (!st.fixValid) return;                    // GPS missed a reading: keep the last state (bell keeps ringing)
++  if (!st.fixValid) { st.outsideCount = 0; return; } // require consecutive valid outside fixes
+   const double d = geo::signedDistance(fence, st.lat, st.lon);
+   const long dl = lround(d);
+@@ -653,5 +721,5 @@
+   st.outsideCount = 0;                                   // inside
+   if (prev == VF_ZONE_OUTSIDE) {
+-    if (d < ZONE_HYSTERESIS_M) { setBell(true); return; }   // must be 3 m back inside
++    if (d < ZONE_HYSTERESIS_M) { setBell(true); return; }   // must be 1 m back inside
+     queueEvent(VF_EVT_RETURN);
+   }
+@@ -686,10 +754,10 @@
+                             (st.distM == INT16_MAX || !st.fixValid ? String("") : " " + String(abs(st.distM)) + " m"));
+   // Sound: ON = ringing now, OFF = switched off, NIGHT = silent hours, AUTO = rings if the cow leaves
+-  const char *sound = bellOn ? "ON" : (st.mode == VF_MODE_SILENT || cfg.bellEnabled == VF_BELLS_OFF) ? "OFF"
++  const char *sound = !st.motorKnown ? "--" : bellOn ? "ON" : (st.mode == VF_MODE_SILENT || cfg.bellEnabled == VF_BELLS_OFF) ? "OFF"
+                     : cfg.bellEnabled == VF_BELLS_NIGHT ? "NIGHT" : "AUTO";
+   display.drawString(0, 39, "SAT " + String(st.fixValid ? st.sats : 0) + "  Sound " + sound);
+   const uint16_t mv = battMv();
+   display.drawString(0, 52, "Battery " + String(batteryPercent(mv)) + " %  " +
+-                            (st.txCount == 0 ? "LoRa ..." : lastRxMs && millis() - lastRxMs < 60000UL ? "LoRa ok" : "LoRa --"));
++                            (st.txCount == 0 ? "LoRa ..." : linkFresh() ? "LoRa ok" : "LoRa --"));
+   display.display();
+ #endif
+@@ -711,4 +779,5 @@
+   waitMs((uint32_t)sleepMs);
+ #else
++  st.elapsedAtWake = elapsedMs() + sleepMs;
+   st.epochMsAtSleep = nowEpochMs();
+   st.sleepMs = sleepMs;
+@@ -777,6 +846,7 @@
+   const int16_t rs = vfRadioBegin(onRadioIrq);
+   LOG("[lora] %s (%d), front end %s\n", rs == RADIOLIB_ERR_NONE ? "ok" : "FAILED", rs, femName());
+-  if (coldBoot && MOTOR_MOVE_AT_BOOT) motorMove(false);   // optional: tighten at power-up
+-  bellOn = false;
++  bellOn = st.servoRing;
++  if (coldBoot) calibrateMotor();
++  nextUnslottedMs = millis() + random(0, 1200);
+ }
+ 
+@@ -786,6 +856,8 @@
+   const bool fast = fastMode();
+   const bool quick = cfg.reportPeriodS < 60;                  // short report period (test)
+-  const bool cold = !st.haveTime || (!st.fixValid && !fast && !quick);
+-  getFix(cold ? GNSS_COLD_TIMEOUT_MS : (fast || quick) ? 1500 : GNSS_FIX_TIMEOUT_MS);
++  serviceFailsafe();
++  // Keep acquiring GNSS in short slices, never block LoRa for the 180 s cold-fix timeout.
++  getFix((!st.fixValid || !st.haveTime || fast || quick || st.failsafeActive) ? 1500 : GNSS_FIX_TIMEOUT_MS);
++  serviceFailsafe();
+ 
+   maybeCreateTestFence();
+@@ -807,9 +879,16 @@
+   // so a slot less than 1 s away is sent now (waiting for it), not after the next reading.
+   const uint32_t lead = fastNow ? FAST_FIX_INTERVAL_MS : 1500;
+-  if (!st.haveTime || (st.nextSlotMs && nowEpochMs() + lead >= st.nextSlotMs)) sendPeriodicReport();
++  if (!st.haveTime) {
++    // No UTC yet: randomized, rate-limited heartbeat using the existing position packet.
++    if ((int32_t)(millis() - nextUnslottedMs) >= 0) {
++      sendPeriodicReport();
++      nextUnslottedMs = millis() + NO_GPS_REPORT_MS + random(0, 400);
++    }
++  } else if (st.nextSlotMs && nowEpochMs() + lead >= st.nextSlotMs) sendPeriodicReport();
++  serviceFailsafe();
+   applyBellPolicy();
+   showStatus();
+ 
+-  if (fastMode()) {                                           // near the fence / outside: stay awake
++  if (fastMode() || !st.fixValid || !st.haveTime || st.failsafeActive) { // also stay awake while acquiring GPS/link
+     const uint32_t used = millis() - loopStart;
+     if (used < FAST_FIX_INTERVAL_MS) waitMs(FAST_FIX_INTERVAL_MS - used);
+--- original/vf_gateway/protocol.h
++++ updated/vf_gateway/protocol.h
+@@ -79,4 +79,5 @@
+ #define VF_FLAG_LOW_BATT    0x04
+ #define VF_FLAG_NO_FENCE    0x08
++#define VF_FLAG_MOTOR_UNKNOWN 0x80 // commanded clapper state unavailable
+ #define VF_FLAG_ZONE_SHIFT  4       // zone stored in bits 4..6
+ 
+--- original/vf_gateway/vf_gateway.ino
++++ updated/vf_gateway/vf_gateway.ino
+@@ -563,5 +563,5 @@
+ #endif
+   if (savedLat != 0 || savedLon != 0) {           // no fix yet: last known position (gateway doesn't move)
+-    d["gpsValid"] = true;
++    d["gpsValid"] = false;  // saved position is not a current GPS fix
+     d["posSource"] = "saved";
+     JsonObject loc = d["location"].to<JsonObject>();
+@@ -570,5 +570,5 @@
+   } else
+   {
+-    d["gpsValid"]  = (GATEWAY_LAT != 0.0 || GATEWAY_LON != 0.0);
++    d["gpsValid"]  = VF_BENCH && (GATEWAY_LAT != 0.0 || GATEWAY_LON != 0.0);
+     if (GATEWAY_LAT != 0.0 || GATEWAY_LON != 0.0) {
+       JsonObject loc = d["location"].to<JsonObject>();
+@@ -585,4 +585,5 @@
+   d["temp_c"]    = serialized(String(temperatureRead(), 1));
+   d["wifi_rssi"] = WiFi.RSSI();
++  d["connectedCollars"] = activeCollars();
+   d["rx"]        = statRx;
+   d["rx_bad"]    = statBad;
+@@ -622,4 +623,5 @@
+   if (VF_BENCH) d["simulated"] = true;         // bench: GPS positions are simulated
+   d["gpsValid"] = fix;
++  d["rxAgeMs"] = millis() - r.rxMillis;
+   if (fix) {
+     JsonObject loc = d["location"].to<JsonObject>();
+@@ -633,5 +635,5 @@
+   d["snrDb"]          = r.snrX4 / 4.0;
+   d["soundMode"]      = (p.mode & VF_MODE_SOUNDING) ? "SOUND" : ((p.mode & 0x0F) == VF_MODE_SILENT ? "SILENT" : "AUTO");
+-  d["clapperState"]   = (p.flags & VF_FLAG_BELL_ON) ? "RELEASED" : "LOCKED";
++  d["clapperState"]   = (p.flags & VF_FLAG_MOTOR_UNKNOWN) ? "UNKNOWN" : (p.flags & VF_FLAG_BELL_ON) ? "RELEASED" : "LOCKED";
+   d["zone"]           = zoneName(zone);
+   if (p.fenceDistM != INT16_MAX) d["fenceDistM"] = p.fenceDistM;
+--- original/index.html
++++ updated/index.html
+@@ -160,4 +160,5 @@
+ let dataMode='DEMO', liveConnected=false, livePort='', lastUpdateSequence=0, bridgeAvailable=false;
+ let deviceFirstFix=false, lastBridgeError='', pendingCommands=new Map();
++function hasPosition(c){return c&&c.gpsValid!==false&&Number.isFinite(c.lat)&&Number.isFinite(c.lng);}
+ function insideFence(point,poly=fence){const x=point.lng,y=point.lat;let inside=false;for(let i=0,j=poly.length-1;i<poly.length;j=i++){const xi=poly[i][1],yi=poly[i][0],xj=poly[j][1],yj=poly[j][0];if(((yi>y)!=(yj>y))&&(x<(xj-xi)*(y-yi)/(yj-yi)+xi))inside=!inside;}return inside;}
+ function escapeHTML(str){return String(str).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+@@ -165,5 +166,5 @@
+ function clamp(n,min,max){return Math.max(min,Math.min(max,n));}
+ function gpsLabel(c){
+- if(c.gpsValid===false)return {label:'Unavailable',kind:'bad',note:'No valid GPS position. Fence checks may be unreliable.'};
++ if(c.gpsValid===false)return {label:'Waiting for GPS',kind:'caution',note:'No valid GPS position. Radio connectivity is independent.'};
+  if(dataMode==='LIVE'&&Date.now()-(c.lastSeen||0)>60000)return {label:'Not updating',kind:'bad',note:'The latest position is over a minute old.'};
+  if(!Number.isFinite(c.gpsAccuracy)||c.gpsAccuracy<=0)return {label:'Position found',kind:'neutral',note:'GPS accuracy has not been reported by the device.'};
+@@ -173,5 +174,5 @@
+ }
+ function signalLabel(c){
+- if(dataMode==='LIVE'&&Date.now()-(c.lastSeen||0)>60000)return {label:'Not connected',kind:'bad',note:'No new animal updates in the last minute.'};
++ if(dataMode==='LIVE'&&(!liveConnected||(liveSource==='MQTT'&&gatewayOnline===false)||Date.now()-(c.lastSeen||0)>60000))return {label:'Not connected',kind:'bad',note:'No new animal updates in the last minute.'};
+  if(!Number.isFinite(c.rssi))return {label:'Not reported',kind:'neutral',note:'Radio signal strength is not available.'};
+  // Approximate RSSI bands only, not a guaranteed measure of LoRa delivery quality.
+@@ -187,4 +188,9 @@
+  const visible=gatewayVisible();strip.classList.toggle('unavailable',!visible||gatewayStale());
+  message.textContent=dataMode==='DEMO'?'Position available · simulated':!gateway?'Waiting for base station GNSS data':gateway.gpsValid===false?'GPS position unavailable':gatewayStale()?'Last known position · not updating':gateway.simulated?`Position available · ${liveSource==='MQTT'?'Wi-Fi':'USB'} test (simulated)`:'Position available · live GNSS';
++ if(dataMode==='LIVE'){
++  const connected=liveConnected&&(liveSource!=='MQTT'||gatewayOnline!==false)&&gateway&&!gatewayStale();
++  const count=connected?(Number.isFinite(gateway.connectedCollars)?gateway.connectedCollars:cows.filter(c=>Date.now()-(c.lastSeen||0)<60000).length):0;
++  message.textContent=`${connected?'Online':'Waiting / offline'} · ${count} cow(s) connected · ${visible?'GPS available':'Waiting for GPS'}`;
++ }
+  focus.disabled=!visible;focus.textContent=gatewayStale()?'Last position':'Show on map';
+  const gb=document.getElementById('gateway-battery');gb.innerHTML=gateway&&Number.isFinite(gateway.battery)?`Gateway battery ${batteryCell(gateway,'Gateway battery')}`:'';
+@@ -255,9 +261,9 @@
+ 
+ function renderEvents(){const el=document.getElementById('event-list');el.innerHTML=events.length?events.slice(0,8).map(e=>`<div class="event"><div class="event-mark ${e.type==='alert'||e.type==='warning'?e.type:''}">${e.type==='alert'||e.type==='warning'?'!':e.type==='command'?'↗':'✓'}</div><div class="event-content"><div class="event-title">${escapeHTML(e.title)}</div><div class="event-desc">${escapeHTML(e.description)}</div></div><div class="event-time">${e.time}</div></div>`).join(''):'<div class="empty">No events yet</div>';document.getElementById('event-count').textContent=`${events.length} events`;}
+-function renderStatistics(){const valid=cows.filter(c=>c.gpsValid!==false);const outside=valid.filter(c=>!insideFence(c)).length;const online=dataMode==='LIVE'?cows.filter(c=>Date.now()-(c.lastSeen||0)<60000).length:cows.length;document.getElementById('stat-total').textContent=cows.length;document.getElementById('stat-inside').textContent=valid.length-outside;document.getElementById('stat-alerts').textContent=outside;document.getElementById('stat-online').textContent=online;document.getElementById('side-count').textContent=outside;document.getElementById('map-animals').textContent=`${cows.length} animals`;document.getElementById('herd-count').textContent=`${cows.length} cows`;}
++function renderStatistics(){const valid=cows.filter(hasPosition);const outside=valid.filter(c=>!insideFence(c)).length;const online=dataMode==='LIVE'?(liveConnected&&(liveSource!=='MQTT'||gatewayOnline!==false)?cows.filter(c=>Date.now()-(c.lastSeen||0)<60000).length:0):cows.length;document.getElementById('stat-total').textContent=cows.length;document.getElementById('stat-inside').textContent=valid.length-outside;document.getElementById('stat-alerts').textContent=outside;document.getElementById('stat-online').textContent=online;document.getElementById('side-count').textContent=outside;document.getElementById('map-animals').textContent=`${cows.length} animals`;document.getElementById('herd-count').textContent=`${cows.length} cows`;}
+ function renderDetails(){
+  const c=cowById(selectedId);document.getElementById('device-source').textContent=dataMode==='LIVE'?'Gateway USB':'LoRa mock';
+  const note=document.getElementById('hardware-note');note.innerHTML=dataMode==='LIVE'?'<strong>Live hardware:</strong> A command is sent over USB. ACK means gateway accepted it; telemetry must confirm actual motor/clapper position.':'<strong>Demo behavior:</strong> Auto releases clapper outside the fence and locks it inside (simulation only).';
+- const locate=document.getElementById('detail-locate-button');locate.disabled=!c;
++ const locate=document.getElementById('detail-locate-button');locate.disabled=!hasPosition(c);
+  if(!c){document.getElementById('detail-name').textContent='Awaiting telemetry';document.getElementById('detail-id').textContent='No live animals received';document.getElementById('detail-status').textContent='NO DATA';document.getElementById('detail-status').className='status-chip';
+   for(const id of ['detail-location','detail-clapper','detail-battery','detail-coordinates','detail-gps-raw','detail-signal-raw'])document.getElementById(id).textContent='—';
+@@ -267,10 +273,10 @@
+  }
+  const state=stateFor(c),gps=gpsLabel(c),signal=signalLabel(c);document.getElementById('detail-name').textContent=c.name;document.getElementById('detail-id').textContent=c.id;
+- const status=document.getElementById('detail-status'),stale=dataMode==='LIVE'&&Date.now()-(c.lastSeen||0)>60000;
+- status.textContent=stale?'OFFLINE':c.gpsValid===false?'GPS LOST':state.outside?'OUTSIDE':'INSIDE';status.className='status-chip'+(state.outside||stale?' out':'');
+- document.getElementById('detail-location').textContent=c.gpsValid===false?'Last known':'On the map';
++ const status=document.getElementById('detail-status'),stale=dataMode==='LIVE'&&(!liveConnected||(liveSource==='MQTT'&&gatewayOnline===false)||Date.now()-(c.lastSeen||0)>60000);
++ status.textContent=stale?'OFFLINE':c.gpsValid===false?'NO GPS':state.outside?'OUTSIDE':'INSIDE';status.className='status-chip'+(state.outside||stale?' out':'');
++ document.getElementById('detail-location').textContent=!hasPosition(c)?'Waiting for GPS':'On the map';
+  setQuality('detail-gps',gps);document.getElementById('detail-gps-note').textContent=gps.note;
+  setQuality('detail-signal',signal);document.getElementById('detail-signal-note').textContent=signal.note;
+- document.getElementById('detail-coordinates').textContent=`${c.lat.toFixed(5)}, ${c.lng.toFixed(5)}${dataMode==='DEMO'?' (demo)':''}`;
++ document.getElementById('detail-coordinates').textContent=hasPosition(c)?`${c.lat.toFixed(5)}, ${c.lng.toFixed(5)}${dataMode==='DEMO'?' (demo)':''}`:'—';
+  document.getElementById('detail-gps-raw').textContent=Number.isFinite(c.gpsAccuracy)&&c.gpsAccuracy>0?`± ${c.gpsAccuracy.toFixed(1)} m`:'Not reported';
+  document.getElementById('detail-signal-raw').textContent=Number.isFinite(c.rssi)?`${c.rssi} dBm`:'Not reported';
+@@ -293,5 +299,5 @@
+ function renderHerd(){const q=document.getElementById('search-cows').value.trim().toLowerCase();const list=cows.filter(c=>(c.name+' '+c.id).toLowerCase().includes(q));
+  const head='<div class="herd-head"><span></span><span>Cow</span><span>Fence</span><span>Sound</span><span>Battery</span><span><span class="head-conn-label">Connection</span></span></div>';
+- document.getElementById('herd-list').innerHTML=list.length?head+list.map((c)=>{const out=c.gpsValid!==false&&!insideFence(c);const index=cowNo(c);return `<button class="herd-item ${selectedId===c.id?'active':''} ${stateFor(c).clapper==='RELEASED'?'ringing':''}" data-cow="${c.id}"><span class="herd-num ${out?'out':''}">${index}</span><span><span class="herd-name">${escapeHTML(c.name)}</span><span class="herd-id" style="display:block">${escapeHTML(c.id)}</span></span><span class="herd-status ${out?'out':''}">${out?'● Outside':'● Inside'}</span>${soundCell(c)}${batteryCell(c)}${connectionCell(c)}</button>`;}).join(''):'<div class="empty">No matching animals</div>';document.querySelectorAll('.herd-item').forEach(b=>b.addEventListener('click',()=>selectCow(b.dataset.cow,true)));}
++ document.getElementById('herd-list').innerHTML=list.length?head+list.map((c)=>{const out=c.gpsValid!==false&&!insideFence(c);const index=cowNo(c);return `<button class="herd-item ${selectedId===c.id?'active':''} ${stateFor(c).clapper==='RELEASED'?'ringing':''}" data-cow="${c.id}"><span class="herd-num ${out?'out':''}">${index}</span><span><span class="herd-name">${escapeHTML(c.name)}</span><span class="herd-id" style="display:block">${escapeHTML(c.id)}</span></span><span class="herd-status ${out?'out':''}">${dataMode==='LIVE'&&(!liveConnected||(liveSource==='MQTT'&&gatewayOnline===false)||Date.now()-(c.lastSeen||0)>60000)?'Offline':!hasPosition(c)?'Waiting for GPS':out?'● Outside':'● Inside'}</span>${soundCell(c)}${batteryCell(c)}${connectionCell(c)}</button>`;}).join(''):'<div class="empty">No matching animals</div>';document.querySelectorAll('.herd-item').forEach(b=>b.addEventListener('click',()=>selectCow(b.dataset.cow,true)));}
+ function cowPopupHtml(c){const n=cowNo(c);const st=stateFor(c);const g=gpsLabel(c);const sig=signalLabel(c);
+  const gcls=g.kind==='good'?'lvl-good':g.kind==='caution'?'lvl-warn':g.kind==='bad'?'lvl-low':'lvl-none';
+@@ -310,5 +316,5 @@
+ function markerHtml(c){const n=cowNo(c);const s=stateFor(c);return `<div class="cow-pin ${s.outside?'alert':''} ${selectedId===c.id?'selected':''}"><svg viewBox="-20 -20 855 661"><use href="#cow-sil-shape" class="cow-ring"/><use href="#cow-sil-shape" class="cow-fill"/><use href="#cow-line-shape" class="cow-line"/><text x="${COW_NUM_X}" y="${COW_NUM_Y}" text-anchor="middle" dominant-baseline="central" font-family="Arial, Helvetica, sans-serif" font-weight="900" font-size="266">${n}</text></svg></div>`;}
+ const COW_NUM_X=434,COW_NUM_Y=263;
+-function renderMarkers(){if(!map){renderFallbackMap();return;}for(const [id,marker] of Object.entries(cowMarkers)){if(!cows.some(c=>c.id===id)){marker.remove();delete cowMarkers[id];}}cows.forEach(c=>{const icon=L.divIcon({className:'',html:markerHtml(c),iconSize:[64,49],iconAnchor:[32,25]});let marker=cowMarkers[c.id];if(!marker){marker=L.marker([c.lat,c.lng],{icon,keyboard:true,title:c.name}).addTo(map);marker.on('click',()=>{if(!drawMode)selectCow(c.id,false);});cowMarkers[c.id]=marker;}else{marker.setLatLng([c.lat,c.lng]);marker.setIcon(icon);}marker.bindPopup(cowPopupHtml(c),{minWidth:270,maxWidth:320,className:'cow-popup'});});}
++function renderMarkers(){if(!map){renderFallbackMap();return;}for(const [id,marker] of Object.entries(cowMarkers)){if(!cows.some(c=>c.id===id&&hasPosition(c))){marker.remove();delete cowMarkers[id];}}cows.filter(hasPosition).forEach(c=>{const icon=L.divIcon({className:'',html:markerHtml(c),iconSize:[64,49],iconAnchor:[32,25]});let marker=cowMarkers[c.id];if(!marker){marker=L.marker([c.lat,c.lng],{icon,keyboard:true,title:c.name}).addTo(map);marker.on('click',()=>{if(!drawMode)selectCow(c.id,false);});cowMarkers[c.id]=marker;}else{marker.setLatLng([c.lat,c.lng]);marker.setIcon(icon);}marker.bindPopup(cowPopupHtml(c),{minWidth:270,maxWidth:320,className:'cow-popup'});});}
+ function renderGatewayMarker(){
+  if(!map)return;
+@@ -332,5 +338,5 @@
+ }
+ function focusGateway(){if(!gatewayVisible())return;if(map){map.setView([gateway.lat,gateway.lng],Math.max(map.getZoom(),16),{animate:true});if(gatewayMarker)gatewayMarker.openPopup();}else{renderFallbackMap();}}
+-function selectCow(id,fly){const c=cowById(id);if(!c)return;selectedId=id;renderDetails();renderHerd();renderMarkers();if(fly&&map)map.panTo([c.lat,c.lng],{animate:true,duration:.45});}
++function selectCow(id,fly){const c=cowById(id);if(!c)return;selectedId=id;renderDetails();renderHerd();renderMarkers();if(fly&&map&&hasPosition(c))map.panTo([c.lat,c.lng],{animate:true,duration:.45});}
+ function renderAll(){renderBells();renderStatistics();renderDetails();renderHerd();renderMarkers();renderGatewayMarker();renderCoverage();renderGatewayStatus();}
+ function renderFence(){if(!map){renderFallbackMap();return;}if(fenceLayer)fenceLayer.remove();fenceLayer=L.polygon(fence,{color:'#2563c9',weight:2.5,fillColor:'#4f8ef0',fillOpacity:.17,dashArray:'9 6'}).addTo(map);}
+@@ -338,5 +344,5 @@
+ function setDrawMode(active){drawMode=active;draft=[];document.getElementById('map').classList.toggle('draw-active',active);['finish-button','undo-button','cancel-button'].forEach(id=>document.getElementById(id).style.display=active?'inline-flex':'none');document.getElementById('draw-button').style.display=active?'none':'inline-flex';renderDraft();}
+ function saveFence(){if(draft.length<3){showToast('Add at least 3 points to save a boundary.',true);return;}const before=new Map(cows.map(c=>[c.id,insideFence(c)]));fence=copy(draft);try{localStorage.setItem(STORAGE_KEY,JSON.stringify(fence));}catch(_){}setDrawMode(false);renderFence();checkFenceTransitions(before);renderAll();addEvent('Virtual boundary updated',`Saved a new ${fence.length}-point polygon.`);if(liveConnected&&dataMode==='LIVE')sendBoundary();else showToast('Boundary saved in this browser.');}
+-function checkFenceTransitions(previous){cows.forEach(c=>{const wasInside=previous.get(c.id),isInside=insideFence(c);if(wasInside!==isInside){if(!isInside){addEvent(`${c.name} is outside the fence`,`${c.id} is outside the defined area.`, 'alert', c.id,'out-'+c.id);}else{clearAlert('out-'+c.id);addEvent(`${c.name} returned to pasture`,`${c.id} is back inside the virtual fence.`);}}});}
++function checkFenceTransitions(previous){cows.filter(hasPosition).forEach(c=>{const wasInside=previous.get(c.id),isInside=insideFence(c);if(wasInside!==isInside){if(!isInside){addEvent(`${c.name} is outside the fence`,`${c.id} is outside the defined area.`, 'alert', c.id,'out-'+c.id);}else{clearAlert('out-'+c.id);addEvent(`${c.name} returned to pasture`,`${c.id} is back inside the virtual fence.`);}}});}
+ // Offline schematic map: same interaction logic, with no external libraries.
+ // Coordinates in this drawing are fictional demo coordinates, not surveyed parcel boundaries.
+@@ -363,5 +369,5 @@
+     ${draftPts.map(p=>`<circle cx="${p.x}" cy="${p.y}" r="7" fill="white" stroke="#b97524" stroke-width="3"/>`).join('')}
+     ${gatewayVisible()?(()=>{const p=fbPoint(gateway.lat,gateway.lng);return `<g class="fallback-gateway"><rect x="${p.x-20}" y="${p.y-20}" rx="10" width="40" height="40" fill="${gatewayStale()?'#8993a8':'#405bb5'}" stroke="#fff" stroke-width="3"/><text x="${p.x}" y="${p.y+6}" text-anchor="middle" font-size="19" fill="white" pointer-events="none">⌂</text><text x="${p.x+26}" y="${p.y-10}" font-size="13" font-weight="750" fill="#304a86">BASE STATION</text></g>`;})():''}
+-    ${cows.map((c,i)=>{const p=fbPoint(c.lat,c.lng),out=!insideFence(c),active=selectedId===c.id;return `<g class="fallback-cow" data-cow="${c.id}" style="cursor:pointer"><circle cx="${p.x}" cy="${p.y}" r="${active?23:20}" fill="${out?'#cf7339':'#2563c9'}" stroke="${active?'#1d4932':'#fff'}" stroke-width="${active?5:3}"/><text x="${p.x}" y="${p.y+5}" text-anchor="middle" font-size="14" font-weight="800" fill="white" pointer-events="none">${cowNo(c)}</text></g>`;}).join('')}`;
++    ${cows.filter(hasPosition).map((c,i)=>{const p=fbPoint(c.lat,c.lng),out=!insideFence(c),active=selectedId===c.id;return `<g class="fallback-cow" data-cow="${c.id}" style="cursor:pointer"><circle cx="${p.x}" cy="${p.y}" r="${active?23:20}" fill="${out?'#cf7339':'#2563c9'}" stroke="${active?'#1d4932':'#fff'}" stroke-width="${active?5:3}"/><text x="${p.x}" y="${p.y+5}" text-anchor="middle" font-size="14" font-weight="800" fill="white" pointer-events="none">${cowNo(c)}</text></g>`;}).join('')}`;
+ }
+ function initFallbackMap(){
+@@ -398,6 +404,6 @@
+ }
+ function resetAll(){if(dataMode!=='DEMO'){showToast('Switch to Simulation mode before resetting mock data.',true);return;}cows=copy(COWS_DEFAULT);fence=copy(FENCE_DEFAULT);try{localStorage.removeItem(STORAGE_KEY);}catch(_){}selectedId='COW-006';gateway=copy(GATEWAY_DEFAULT);events=[];isPlaying=true;speed=1;document.getElementById('play-button').textContent='Ⅱ Pause';document.querySelectorAll('[data-speed]').forEach(b=>b.classList.toggle('on',+b.dataset.speed===1));setDrawMode(false);renderFence();renderAll();addEvent('Simulation reset','Demo GNSS positions and Parc de Milan boundary restored.');showToast('Simulation reset to initial state.');if(map)map.fitBounds(L.latLngBounds([...fence,...cows.map(c=>[c.lat,c.lng]),[gateway.lat,gateway.lng]]),{padding:[40,40],maxZoom:18});}
+-function exportData(){const payload={schema:'cowbell-demo-v1',source:dataMode==='LIVE'?'hardware':'mock',generatedAt:new Date().toISOString(),boundary:fence,baseStation:gateway,animals:cows.map(c=>({...c,insideBoundary:insideFence(c),clapperState:stateFor(c).clapper})),events};const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=dataMode==='LIVE'?'rebell-live-data.json':'rebell-demo-data.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);showToast('Demo data exported as JSON.');}
+-function setup(){document.getElementById('sound-toggle').addEventListener('click',toggleBellAlerts);updateBellButton();document.getElementById('draw-button').addEventListener('click',()=>setDrawMode(true));document.getElementById('finish-button').addEventListener('click',saveFence);document.getElementById('undo-button').addEventListener('click',()=>{draft.pop();renderDraft();});document.getElementById('cancel-button').addEventListener('click',()=>setDrawMode(false));document.getElementById('reset-fence').addEventListener('click',()=>{const before=new Map(cows.map(c=>[c.id,insideFence(c)]));fence=copy(FENCE_DEFAULT);try{localStorage.removeItem(STORAGE_KEY);}catch(_){}setDrawMode(false);renderFence();checkFenceTransitions(before);renderAll();addEvent('Boundary reset','Restored the Parc de Milan sample boundary.');if(liveConnected&&dataMode==='LIVE')sendBoundary();else showToast('Default boundary restored.');});document.querySelectorAll('.mode-btn').forEach(b=>b.addEventListener('click',()=>commandSound(b.dataset.mode)));document.getElementById('search-cows').addEventListener('input',renderHerd);document.getElementById('gateway-focus').addEventListener('click',focusGateway);document.getElementById('coverage-toggle').addEventListener('change',e=>{showCoverage=e.currentTarget.checked;renderCoverage();});document.getElementById('detail-locate-button').addEventListener('click',()=>{const c=cowById(selectedId);if(c&&map)map.setView([c.lat,c.lng],Math.max(map.getZoom(),16),{animate:true});});document.getElementById('breach-button').addEventListener('click',simulateBreach);document.getElementById('play-button').addEventListener('click',e=>{isPlaying=!isPlaying;e.currentTarget.textContent=isPlaying?'Ⅱ Pause':'▶ Resume';showToast(isPlaying?'Simulation resumed':'Simulation paused');});document.querySelectorAll('[data-speed]').forEach(b=>b.addEventListener('click',()=>{speed=+b.dataset.speed;document.querySelectorAll('[data-speed]').forEach(x=>x.classList.toggle('on',+x.dataset.speed===speed));}));document.getElementById('reset-button').addEventListener('click',resetAll);document.getElementById('export-button').addEventListener('click',exportData);document.querySelectorAll('[data-nav]').forEach(btn=>btn.addEventListener('click',()=>{document.querySelectorAll('[data-nav]').forEach(n=>n.classList.toggle('active',n===btn));const target=document.getElementById(btn.dataset.nav);if(target)target.scrollIntoView({behavior:'smooth',block:'start'});if(map)setTimeout(()=>map.invalidateSize(),350);}));document.addEventListener('keydown',e=>{if(e.key==='Escape'&&drawMode)setDrawMode(false);});initMap();renderAll();addEvent('Simulation started','All 6 example cows and the GNSS base station are within Parc de Milan.');simulationTimer=setInterval(simulateStep,1600);}
++function exportData(){const payload={schema:'cowbell-demo-v1',source:dataMode==='LIVE'?'hardware':'mock',generatedAt:new Date().toISOString(),boundary:fence,baseStation:gateway,animals:cows.map(c=>({...c,insideBoundary:hasPosition(c)?insideFence(c):null,clapperState:stateFor(c).clapper})),events};const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=dataMode==='LIVE'?'rebell-live-data.json':'rebell-demo-data.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);showToast('Demo data exported as JSON.');}
++function setup(){document.getElementById('sound-toggle').addEventListener('click',toggleBellAlerts);updateBellButton();document.getElementById('draw-button').addEventListener('click',()=>setDrawMode(true));document.getElementById('finish-button').addEventListener('click',saveFence);document.getElementById('undo-button').addEventListener('click',()=>{draft.pop();renderDraft();});document.getElementById('cancel-button').addEventListener('click',()=>setDrawMode(false));document.getElementById('reset-fence').addEventListener('click',()=>{const before=new Map(cows.map(c=>[c.id,insideFence(c)]));fence=copy(FENCE_DEFAULT);try{localStorage.removeItem(STORAGE_KEY);}catch(_){}setDrawMode(false);renderFence();checkFenceTransitions(before);renderAll();addEvent('Boundary reset','Restored the Parc de Milan sample boundary.');if(liveConnected&&dataMode==='LIVE')sendBoundary();else showToast('Default boundary restored.');});document.querySelectorAll('.mode-btn').forEach(b=>b.addEventListener('click',()=>commandSound(b.dataset.mode)));document.getElementById('search-cows').addEventListener('input',renderHerd);document.getElementById('gateway-focus').addEventListener('click',focusGateway);document.getElementById('coverage-toggle').addEventListener('change',e=>{showCoverage=e.currentTarget.checked;renderCoverage();});document.getElementById('detail-locate-button').addEventListener('click',()=>{const c=cowById(selectedId);if(hasPosition(c)&&map)map.setView([c.lat,c.lng],Math.max(map.getZoom(),16),{animate:true});});document.getElementById('breach-button').addEventListener('click',simulateBreach);document.getElementById('play-button').addEventListener('click',e=>{isPlaying=!isPlaying;e.currentTarget.textContent=isPlaying?'Ⅱ Pause':'▶ Resume';showToast(isPlaying?'Simulation resumed':'Simulation paused');});document.querySelectorAll('[data-speed]').forEach(b=>b.addEventListener('click',()=>{speed=+b.dataset.speed;document.querySelectorAll('[data-speed]').forEach(x=>x.classList.toggle('on',+x.dataset.speed===speed));}));document.getElementById('reset-button').addEventListener('click',resetAll);document.getElementById('export-button').addEventListener('click',exportData);document.querySelectorAll('[data-nav]').forEach(btn=>btn.addEventListener('click',()=>{document.querySelectorAll('[data-nav]').forEach(n=>n.classList.toggle('active',n===btn));const target=document.getElementById(btn.dataset.nav);if(target)target.scrollIntoView({behavior:'smooth',block:'start'});if(map)setTimeout(()=>map.invalidateSize(),350);}));document.addEventListener('keydown',e=>{if(e.key==='Escape'&&drawMode)setDrawMode(false);});initMap();renderAll();addEvent('Simulation started','All 6 example cows and the GNSS base station are within Parc de Milan.');simulationTimer=setInterval(simulateStep,1600);}
+ 
+ // --- USB / Desktop adapter: local server, no dependency in browser other than native fetch. ---
+@@ -425,6 +431,6 @@
+ const COW_NAMES=['Maple','Clover','Daisy','Bella','Luna','Moka','Rosie','Hazel','Willow','Pearl','Ginger','Poppy','Honey','Olive','Ruby','Fern','Tulip','Nora','Lily','Bluebell'];
+ function cowNameFor(id,given){if(typeof given==='string'&&given.trim())return given.trim().slice(0,24);const m=String(id).match(/(\d+)\s*$/);if(!m)return id;const n=parseInt(m[1],10);return n>=1?COW_NAMES[(n-1)%COW_NAMES.length]+(n>COW_NAMES.length?' '+Math.ceil(n/COW_NAMES.length):''):id;}
+-function handleTelemetry(pkt){const id=pkt.deviceId||pkt.id;const loc=pkt.location||{};const lat=loc.latitude??pkt.latitude,lng=loc.longitude??pkt.longitude;if(typeof id!=='string'||!Number.isFinite(lat)||!Number.isFinite(lng))return;const old=cowById(id);const previouslyInside=old?insideFence(old):null;
+- const c=old||{id,name:cowNameFor(id,pkt.name),lat,lng,battery:null,gpsAccuracy:0,rssi:null,mode:'UNKNOWN',gpsValid:true,clapperState:'UNKNOWN'};if(!old){cows.push(c);cows.sort((a,b)=>cowNo(a)-cowNo(b));try{if(map&&map.getBounds&&!map.getBounds().contains([lat,lng])){map.setView([lat,lng],17);addEvent(`${c.name} is far from the map view`,'Map moved to its position. Draw a fence there with Draw boundary.','info',c.id);}}catch(_){}}c.lat=lat;c.lng=lng;c.lastSeen=Date.now();c.gpsValid=pkt.gpsValid!==false;
++function handleTelemetry(pkt){const id=pkt.deviceId||pkt.id;const loc=pkt.location||{};const lat=loc.latitude??pkt.latitude,lng=loc.longitude??pkt.longitude;if(typeof id!=='string')return;const valid=pkt.gpsValid!==false&&Number.isFinite(lat)&&Number.isFinite(lng)&&Math.abs(lat)<=90&&Math.abs(lng)<=180; if(pkt.gpsValid!==false&&!valid)return;const old=cowById(id);const previouslyInside=hasPosition(old)?insideFence(old):null;
++ const c=old||{id,name:cowNameFor(id,pkt.name),lat,lng,battery:null,gpsAccuracy:0,rssi:null,mode:'UNKNOWN',gpsValid:true,clapperState:'UNKNOWN'};if(!old){cows.push(c);cows.sort((a,b)=>cowNo(a)-cowNo(b));try{if(valid&&map&&map.getBounds&&!map.getBounds().contains([lat,lng])){map.setView([lat,lng],17);addEvent(`${c.name} is far from the map view`,'Map moved to its position. Draw a fence there with Draw boundary.','info',c.id);}}catch(_){}}c.lat=valid?lat:null;c.lng=valid?lng:null;c.lastSeen=Date.now()-Math.max(0,Number.isFinite(pkt.rxAgeMs)?pkt.rxAgeMs:0);c.gpsValid=valid;
+  if(Number.isFinite(pkt.batteryPercent??pkt.battery))c.battery=clamp(Math.round(pkt.batteryPercent??pkt.battery),0,100);
+  if(Number.isFinite(loc.accuracyM??pkt.gpsAccuracy))c.gpsAccuracy=loc.accuracyM??pkt.gpsAccuracy;
+@@ -437,5 +443,5 @@
+  if(c.gpsValid&&fence.length>=3){const nowInside=insideFence(c),d=fenceDistM(c),who=`Cow ${cowNo(c)} (${id})`;if(!nowInside){c.nearFence=false;clearAlert('near-'+id);if(previouslyInside!==false)addEvent(`${c.name} is outside the fence`,`${who} is ${Math.max(1,Math.round(d))} m outside the fence. The bell is ringing.`,'alert',id,'out-'+id);}else{if(previouslyInside===false){clearAlert('out-'+id);addEvent(`${c.name} is back inside`,`${who} returned inside the fence.`,'info',id);showAlert(`${c.name} is back inside`,`${who} returned inside the fence.`,'info','back-'+id,8000);}if(d<NEAR_FENCE_M&&!c.nearFence){c.nearFence=true;addEvent(`${c.name} is near the fence`,`${who} is ${d<1?'less than 1':Math.round(d)} m from the fence.`,'warning',id,'near-'+id);}else if(d>=NEAR_FENCE_M+2&&c.nearFence){c.nearFence=false;clearAlert('near-'+id);}}}
+  if(Number.isFinite(c.battery)){if(c.battery<LOW_BATTERY_PCT&&!c.lowBattAlert){c.lowBattAlert=true;addEvent(`Low battery · ${c.name}`,`Cow ${cowNo(c)} (${id}) collar battery at ${c.battery} %. Charge or swap it soon.`,'alert',id,'batt-'+id);}else if(c.battery>=LOW_BATTERY_PCT+5&&c.lowBattAlert){c.lowBattAlert=false;clearAlert('batt-'+id);}}
+- if(!deviceFirstFix){deviceFirstFix=true;if(map)map.setView([lat,lng],16);}renderAll();}
++ if(valid&&!deviceFirstFix){deviceFirstFix=true;if(map)map.setView([lat,lng],16);}renderAll();}
+ function handleGatewayPosition(pkt){
+  if(pkt.bells&&typeof pkt.bells==='object')applyGatewayBells(pkt.bells);
+@@ -443,7 +449,7 @@
+  const gwBatt=Number.isFinite(pkt.batt_pct??pkt.batteryPercent)?clamp(Math.round(pkt.batt_pct??pkt.batteryPercent),0,100):null;
+  if(gwBatt!==null){if(gwBatt<LOW_BATTERY_PCT&&!gatewayLowBatt){gatewayLowBatt=true;addEvent('Low battery · Gateway',`Gateway battery at ${gwBatt} %. Charge it soon, or the website stops getting data.`,'alert',null,'batt-gw');}else if(gwBatt>=LOW_BATTERY_PCT+5&&gatewayLowBatt){gatewayLowBatt=false;clearAlert('batt-gw');}}
+- if(pkt.gpsValid===false){if(gateway){gateway.gpsValid=false;gateway.battery=gwBatt;gateway.lastSeen=Date.now();}else gateway={gpsValid:false,battery:gwBatt,lastSeen:Date.now()};renderAll();return;}
++ if(pkt.gpsValid===false){if(gateway){gateway.gpsValid=false;gateway.battery=gwBatt;gateway.lastSeen=Date.now();}else gateway={gpsValid:false,battery:gwBatt,lastSeen:Date.now()};gateway.connectedCollars=pkt.connectedCollars;renderAll();return;}
+  if(!Number.isFinite(lat)||!Number.isFinite(lng)||Math.abs(lat)>90||Math.abs(lng)>180)return;
+- const first=!gatewayVisible();gateway={battery:gwBatt,lat,lng,gpsAccuracy:Number.isFinite(loc.accuracyM??pkt.gpsAccuracy)?loc.accuracyM??pkt.gpsAccuracy:null,gpsValid:true,simulated:pkt.simulated===true,lastSeen:Date.now()};
++ const first=!gatewayVisible();gateway={battery:gwBatt,lat,lng,connectedCollars:pkt.connectedCollars,gpsAccuracy:Number.isFinite(loc.accuracyM??pkt.gpsAccuracy)?loc.accuracyM??pkt.gpsAccuracy:null,gpsValid:true,simulated:pkt.simulated===true,lastSeen:Date.now()};
+  if(first){addEvent('Base station GPS available',gateway.simulated?`${liveSource==='MQTT'?'Wi-Fi':'USB'} test position (simulated), not real GNSS.`:'Gateway GNSS position received.');if(!deviceFirstFix&&map)map.setView([lat,lng],16);}
+  renderAll();
+@@ -470,5 +476,5 @@
+ function validPacket(p){if(!p||typeof p!=='object'||Array.isArray(p))return false;if(!['telemetry','gateway_position','event','ack'].includes(p.type))return false;if(p.type==='telemetry'&&!DEVICE_ID_PATTERN.test(String(p.deviceId??p.id??'')))return false;return true;}
+ function onMqttMessage(topic,payload){if(!topic.startsWith(mqttTopic+'/'))return;const sub=topic.slice(mqttTopic.length+1);if(sub.startsWith('cmd/'))return;
+- if(sub==='online'){const on=payload.toString()==='1';if(gatewayOnline!==on){if(gatewayOnline!==null||!on)addEvent(on?'Wi-Fi gateway online':'Wi-Fi gateway offline',on?'Gateway reconnected to the broker.':'Broker reports the gateway lost its connection.',on?'info':'alert');gatewayOnline=on;}setMqttState(on?`Connected · gateway online`:`Connected · gateway offline`,on);return;}
++ if(sub==='online'){const on=payload.toString()==='1';if(gatewayOnline!==on){if(gatewayOnline!==null||!on)addEvent(on?'Wi-Fi gateway online':'Wi-Fi gateway offline',on?'Gateway reconnected to the broker.':'Broker reports the gateway lost its connection.',on?'info':'alert');gatewayOnline=on;}setMqttState(on?`Connected · gateway online`:`Connected · gateway offline`,on);renderAll();return;}
+  if(payload.length>4096)return;let pkt;try{pkt=JSON.parse(payload.toString());}catch(_){return;}if(validPacket(pkt))handleBridgePacket(pkt);}
+ async function connectMQTT(){const input=document.getElementById('mqtt-topic');const t=input.value.trim().replace(/\/+$/,'');if(!TOPIC_PATTERN.test(t)){showToast('Enter the topic printed by the gateway, e.g. rebell/A1B2C3D4E5F6.',true);return;}
